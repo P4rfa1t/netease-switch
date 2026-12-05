@@ -26,14 +26,15 @@ ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections -fdata-sections \
 			$(ARCH) $(DEFINES)
 
+CPPFLAGS	+=	-DLV_CONF_INCLUDE_SIMPLE
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__
 
 CXXFLAGS	:= $(CFLAGS) -std=gnu++17 -fexceptions
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	:=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	:=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(TARGET).map
 
-LIBS	:=	-lSDL2_ttf -lharfbuzz -lfreetype -lSDL2_image -lpng16 -ljpeg -lwebp \
+LIBS	:=	liblvgl.a -lfreetype -lharfbuzz -lfreetype -lSDL2_image -lpng16 -ljpeg -lwebp \
 			-lz -lbz2 -lSDL2 -lEGL -lglapi -ldrm_nouveau \
 			-lavformat -lavcodec -lswresample -lavutil -ldav1d -lz -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lnx -lm
 
@@ -69,6 +70,8 @@ export OFILES 	:=	$(OFILES_BIN) $(OFILES_SRC)
 export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES)))
 
 export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+			-I$(CURDIR)/third_party/lvgl \
+			-I$(PORTLIBS)/include/freetype2 \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
 			-I$(CURDIR)/$(BUILD)
 
@@ -101,6 +104,7 @@ else
 endif
 
 ifeq ($(strip $(NO_ICON)),)
+	export NRO_ICON_DEP := $(APP_ICON)
 	export NROFLAGS += --icon=$(APP_ICON)
 endif
 
@@ -114,6 +118,8 @@ endif
 
 ifneq ($(ROMFS),)
 	export NROFLAGS += --romfsdir=$(CURDIR)/$(ROMFS)
+	# Include directories so resource additions and deletions also repackage the NRO.
+	export NRO_ROMFS_DEPS := $(shell find "$(CURDIR)/$(ROMFS)" -print)
 endif
 
 .PHONY: $(BUILD) clean all
@@ -140,10 +146,22 @@ else
 
 DEPENDS	:=	$(OFILES:.o=.d)
 
+LVGL_SRC := $(TOPDIR)/third_party/lvgl/src
+# Compile the core and software renderer. SDL and the application supply the port and image decoders.
+LVGL_FILES := $(sort $(shell find "$(LVGL_SRC)" -type d \
+	\( -path '*/src/drivers' -o -path '*/draw/nxp' -o -path '*/draw/renesas' \
+	   -o -path '*/draw/sdl' -o -path '*/draw/vg_lite' -o -path '*/draw/sw/arm2d' \
+	   -o \( -path '*/src/libs/*' ! -path '*/src/libs/bin_decoder' \) \) -prune \
+	-o -type f -name '*.c' -print))
+LVGL_OBJECTS := $(patsubst $(LVGL_SRC)/%.c,lvgl/%.o,$(LVGL_FILES))
+CFLAGS_LVGL := $(filter-out -Wall,$(CFLAGS)) -O2
+
 #---------------------------------------------------------------------------------
 ifeq ($(strip $(APP_JSON)),)
 
 all	:	$(OUTPUT).nro
+
+$(OUTPUT).nro	:	$(NRO_ICON_DEP) $(NRO_ROMFS_DEPS)
 
 ifeq ($(strip $(NO_NACP)),)
 $(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp
@@ -160,7 +178,16 @@ $(OUTPUT).nso	:	$(OUTPUT).elf
 
 endif
 
-$(OUTPUT).elf	:	$(OFILES)
+$(OUTPUT).elf	:	$(OFILES) liblvgl.a
+
+liblvgl.a: $(LVGL_OBJECTS)
+	@echo archiving $@
+	@rm -f $@
+	@$(AR) rcs $@ $(LVGL_OBJECTS)
+
+lvgl/%.o: $(LVGL_SRC)/%.c $(TOPDIR)/include/lv_conf.h
+	@mkdir -p $(@D)
+	@$(CC) $(CPPFLAGS) $(CFLAGS_LVGL) -c $< -o $@
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 

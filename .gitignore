@@ -10,6 +10,14 @@ build/
 *.d
 .DS_Store
 
+# Local runtime data and authentication files
+log/
+music_u.txt
+cookie.txt
+cookies.json
+device_id.txt
+last.log
+
 # console keys, never commit
 prod.keys
 keys.dat

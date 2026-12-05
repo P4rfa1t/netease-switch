@@ -3,263 +3,357 @@
 #include <SDL2/SDL_image.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstdio>
+#include <array>
 #include <cstring>
+#include <limits>
+#include <list>
+#include <map>
+#include <new>
+#include <utility>
 
 #include "util.hpp"
 
 namespace ntv {
+namespace {
 
-uint32_t rgba(int r, int g, int b, int a) {
-    return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)>;
+
+Surface scaleSurface(SDL_Surface *source, int width, int height) {
+    Surface dest(SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_RGBA32), SDL_FreeSurface);
+    if (!dest) return dest;
+    SDL_SetSurfaceBlendMode(source, SDL_BLENDMODE_NONE);
+    if (SDL_BlitScaled(source, nullptr, dest.get(), nullptr) != 0) {
+        Surface converted(SDL_ConvertSurfaceFormat(source, SDL_PIXELFORMAT_RGBA32, 0), SDL_FreeSurface);
+        if (converted) SDL_SetSurfaceBlendMode(converted.get(), SDL_BLENDMODE_NONE);
+        if (!converted || SDL_BlitScaled(converted.get(), nullptr, dest.get(), nullptr) != 0) dest.reset();
+    }
+    return dest;
 }
 
-static SDL_Color toColor(uint32_t c) {
-    SDL_Color color{};
-    color.a = (Uint8)((c >> 24) & 0xFF);
-    color.r = (Uint8)((c >> 16) & 0xFF);
-    color.g = (Uint8)((c >> 8) & 0xFF);
-    color.b = (Uint8)(c & 0xFF);
-    return color;
+SDL_Color sampleAccent(SDL_Surface *surface) {
+    constexpr int side = 12;
+    auto sample = scaleSurface(surface, side, side);
+    if (!sample || SDL_LockSurface(sample.get()) != 0) return {25, 25, 30, 255};
+    const auto *pixels = static_cast<const uint8_t *>(sample->pixels);
+    unsigned red = 0, green = 0, blue = 0, weights = 0;
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const auto *p = pixels + y * sample->pitch + x * 4;
+            red += p[0] * p[3];
+            green += p[1] * p[3];
+            blue += p[2] * p[3];
+            weights += p[3];
+        }
+    }
+    SDL_UnlockSurface(sample.get());
+    if (!weights) return {25, 25, 30, 255};
+    const auto dark = [weights](unsigned value) { return static_cast<uint8_t>(17 + value * 4 / (weights * 15)); };
+    return {dark(red), dark(green), dark(blue), 255};
 }
 
-bool Ui::init(SDL_Renderer *renderer) {
-    renderer_ = renderer;
-    IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG);
-    if (TTF_Init() != 0) {
-        logf("[ui] TTF_Init failed: %s", TTF_GetError());
-        return false;
+} // namespace
+
+LvImage::LvImage(int width, int height) : pixels_(static_cast<size_t>(width) * height) {
+    descriptor_.header.magic = LV_IMAGE_HEADER_MAGIC;
+    descriptor_.header.cf = LV_COLOR_FORMAT_ARGB8888;
+    descriptor_.header.w = width;
+    descriptor_.header.h = height;
+    descriptor_.header.stride = width * sizeof(uint32_t);
+    descriptor_.data_size = static_cast<uint32_t>(pixels_.size() * sizeof(uint32_t));
+    descriptor_.data = reinterpret_cast<const uint8_t *>(pixels_.data());
+}
+
+std::unique_ptr<LvImage> LvAssets::fromSurface(SDL_Surface *surface) {
+    if (!surface || surface->w <= 0 || surface->h <= 0) return {};
+    Surface resized(nullptr, SDL_FreeSurface);
+    const int longest = std::max(surface->w, surface->h);
+    if (longest > 2048) {
+        const auto scaled = [longest](int n) {
+            return std::max(1, static_cast<int>(static_cast<int64_t>(n) * 1024 / longest));
+        };
+        resized = scaleSurface(surface, scaled(surface->w), scaled(surface->h));
+        if (!resized) return {};
+        surface = resized.get();
+    }
+    Surface converted(nullptr, SDL_FreeSurface);
+    if (surface->format->format != SDL_PIXELFORMAT_ARGB8888) {
+        converted.reset(SDL_ConvertSurfaceFormat(surface, SDL_PIXELFORMAT_ARGB8888, 0));
+        if (!converted) return {};
+        surface = converted.get();
+    }
+    auto image = std::unique_ptr<LvImage>(new LvImage(surface->w, surface->h));
+    if (SDL_LockSurface(surface) != 0) return {};
+    const auto *pixels = static_cast<const uint8_t *>(surface->pixels);
+    const size_t stride = image->descriptor_.header.stride;
+    for (int y = 0; y < surface->h; ++y) {
+        memcpy(image->pixels_.data() + static_cast<size_t>(y) * surface->w,
+               pixels + static_cast<size_t>(y) * surface->pitch, stride);
+    }
+    SDL_UnlockSurface(surface);
+    return image;
+}
+
+struct LvAssets::Impl {
+    using Image = std::shared_ptr<LvImage>;
+    struct CachedImage {
+        Image image;
+        SDL_Color accent;
+        std::list<std::string>::iterator recent;
+    };
+    struct Binding {
+        std::string url;
+        Image source;
+        lv_event_dsc_t *deletion = nullptr;
+    };
+
+    bool owns_image_library = false;
+    std::map<std::string, Image> icons;
+    Image placeholder;
+    std::map<std::string, CachedImage> images;
+    std::list<std::string> recent;
+    size_t image_bytes = 0;
+    std::map<lv_obj_t *, Binding> bindings;
+
+    ~Impl() {
+        if (lv_is_initialized()) {
+            while (!bindings.empty()) {
+                auto item = bindings.begin();
+                auto *obj = item->first;
+                auto binding = std::move(item->second);
+                bindings.erase(item);
+                lv_obj_remove_event_dsc(obj, binding.deletion);
+                setSource(obj, nullptr);
+                if (binding.source) dropCache(*binding.source);
+            }
+            for (const auto &item : images) dropCache(*item.second.image);
+            for (const auto &item : icons) dropCache(*item.second);
+        }
+        if (owns_image_library) IMG_Quit();
     }
 
-    Result rc = plGetSharedFontByType(&font_data_, PlSharedFontType_ChineseSimplified);
-    if (R_FAILED(rc)) rc = plGetSharedFontByType(&font_data_, PlSharedFontType_Standard);
-    if (R_FAILED(rc)) {
-        logf("[ui] shared font unavailable: 0x%x", rc);
+    static void dropCache(const LvImage &image) {
+        if (lv_image_cache_is_enabled()) lv_image_cache_drop(image.descriptor());
+        else if (lv_image_header_cache_is_enabled()) lv_image_header_cache_drop(image.descriptor());
+    }
+
+    static void setSource(lv_obj_t *obj, const lv_image_dsc_t *src) {
+        if (lv_image_get_src(obj) == src) return;
+        lv_image_set_src(obj, src);
+        // A failed decoder allocation can leave LVGL's earlier source installed.
+        if (src && lv_image_get_src(obj) != src) lv_image_set_src(obj, nullptr);
+    }
+
+    Image lookup(const std::string &url) {
+        auto item = images.find(url);
+        if (item == images.end()) return {};
+        recent.splice(recent.begin(), recent, item->second.recent);
+        return item->second.image;
+    }
+
+    static void widgetDeleted(lv_event_t *event) {
+        auto &self = *static_cast<Impl *>(lv_event_get_user_data(event));
+        auto item = self.bindings.find(lv_event_get_current_target_obj(event));
+        if (item == self.bindings.end()) return;
+        if (item->second.source) dropCache(*item->second.source);
+        self.bindings.erase(item);
+    }
+
+    void assign(lv_obj_t *obj, Binding &binding, const Image &src) {
+        auto previous = std::exchange(binding.source, src);
+        // Retain both images until LVGL has switched its source.
+        const auto current = binding.source;
+        setSource(obj, current ? current->descriptor() : nullptr);
+        if (previous && previous != current) dropCache(*previous);
+    }
+
+    bool bind(lv_obj_t *obj, std::string url, const Image &src) {
+        if (!obj || !lv_obj_is_valid(obj) || !lv_obj_has_class(obj, &lv_image_class)) return false;
+        auto [item, inserted] = bindings.try_emplace(obj);
+        if (inserted) {
+            item->second.deletion = lv_obj_add_event_cb(obj, &Impl::widgetDeleted, LV_EVENT_DELETE, this);
+            if (!item->second.deletion) {
+                bindings.erase(item);
+                return false;
+            }
+        }
+        item->second.url = std::move(url);
+        assign(obj, item->second, src);
+        return true;
+    }
+
+    void refresh(const std::string &url, const Image &src) {
+        for (auto item = bindings.begin(); item != bindings.end();) {
+            auto *obj = item->first;
+            if (item->second.url == url) assign(obj, item->second, src);
+            item = bindings.upper_bound(obj);
+        }
+    }
+
+    void evictOldest() {
+        auto old = images.find(recent.back());
+        refresh(old->first, placeholder);
+        dropCache(*old->second.image);
+        image_bytes -= old->second.image->descriptor()->data_size;
+        images.erase(old);
+        recent.pop_back();
+    }
+};
+
+LvAssets::LvAssets() = default;
+LvAssets::~LvAssets() = default;
+
+bool LvAssets::init(const char *icon_directory) {
+    if (impl_) return true;
+    if (!icon_directory || !lv_is_initialized()) return false;
+    try {
+        auto impl = std::make_unique<Impl>();
+        constexpr int required = IMG_INIT_PNG | IMG_INIT_JPG;
+        impl->owns_image_library = IMG_Init(0) == 0;
+        const int loaded = IMG_Init(required | IMG_INIT_WEBP);
+        if ((loaded & required) != required) {
+            logf("[lvassets] SDL_image initialization failed: %s", IMG_GetError());
+            return false;
+        }
+        if (!(loaded & IMG_INIT_WEBP)) logf("[lvassets] WebP decoder unavailable");
+        constexpr std::array<const char *, 28> names{
+            "search", "logout", "back", "play", "pause", "prev", "next", "like", "like_filled",
+            "mode_seq", "mode_one", "mode_shuffle", "lyrics", "playing", "recent", "playlist",
+            "toplist", "artist", "album", "cover_placeholder", "disc", "tonearm",
+            "settings", "queue", "style", "podcast", "heart_mode", "refresh",
+        };
+        for (const char *name : names) {
+            const std::string path = std::string(icon_directory) + "/" + name + ".png";
+            Surface surface(IMG_Load(path.c_str()), SDL_FreeSurface);
+            auto image = fromSurface(surface.get());
+            if (!image) {
+                logf("[lvassets] cannot load %s: %s", path.c_str(), IMG_GetError());
+                return false;
+            }
+            impl->icons.emplace(name, std::move(image));
+        }
+        impl->placeholder = impl->icons.at("cover_placeholder");
+        impl_ = std::move(impl);
+        return true;
+    } catch (const std::bad_alloc &) {
+        logf("[lvassets] insufficient memory to load icons");
         return false;
     }
-    has_font_ = true;
-    logf("[ui] shared font loaded, %u bytes", font_data_.size);
+}
+
+void LvAssets::shutdown() {
+    impl_.reset();
+}
+
+void LvAssets::clearImages() {
+    if (!impl_) return;
+    if (!lv_is_initialized()) {
+        impl_->images.clear();
+        impl_->recent.clear();
+        impl_->image_bytes = 0;
+        return;
+    }
+    while (!impl_->recent.empty()) impl_->evictOldest();
+}
+
+bool LvAssets::bindImage(lv_obj_t *img, const std::string &sized_url) {
+    if (!impl_ || !lv_is_initialized()) return false;
+    auto source = impl_->lookup(sized_url);
+    return impl_->bind(img, sized_url, source ? source : impl_->placeholder);
+}
+
+bool LvAssets::bindIcon(lv_obj_t *img, const std::string &name) {
+    if (!impl_ || !lv_is_initialized()) return false;
+    const auto found = impl_->icons.find(name);
+    return found != impl_->icons.end() && impl_->bind(img, {}, found->second);
+}
+
+bool LvAssets::bindQrImage(lv_obj_t *img, std::unique_ptr<LvImage> image) {
+    if (!impl_ || !lv_is_initialized()) return false;
+    return impl_->bind(img, {}, std::move(image));
+}
+
+bool LvAssets::hasImage(const std::string &sized_url) {
+    return impl_ && impl_->lookup(sized_url) != nullptr;
+}
+
+bool LvAssets::imageAccent(const std::string &sized_url, uint8_t &r, uint8_t &g, uint8_t &b) const {
+    if (!impl_) return false;
+    const auto it = impl_->images.find(sized_url);
+    if (it == impl_->images.end()) return false;
+    const auto &accent = it->second.accent;
+    r = accent.r;
+    g = accent.g;
+    b = accent.b;
     return true;
 }
 
-void Ui::shutdown() {
-    for (auto &kv : cache_) SDL_DestroyTexture(kv.second);
-    cache_.clear();
-    for (auto &kv : images_) SDL_DestroyTexture(kv.second);
-    images_.clear();
-    IMG_Quit();
-    for (auto &kv : fonts_) TTF_CloseFont(kv.second);
-    fonts_.clear();
-    TTF_Quit();
-}
-
-TTF_Font *Ui::font(int size) {
-    auto it = fonts_.find(size);
-    if (it != fonts_.end()) return it->second;
-    if (!has_font_) return nullptr;
-
-    SDL_RWops *rw = SDL_RWFromConstMem(font_data_.address, (int)font_data_.size);
-    TTF_Font *f = TTF_OpenFontRW(rw, 1, size);
-    if (!f) logf("[ui] TTF_OpenFontRW(%d) failed: %s", size, TTF_GetError());
-    fonts_[size] = f;
-    return f;
-}
-
-SDL_Texture *Ui::texture(const std::string &value, int size, uint32_t color) {
-    char keybuf[64];
-    snprintf(keybuf, sizeof(keybuf), "%d:%08X:", size, color);
-    std::string key = keybuf + value;
-
-    auto it = cache_.find(key);
-    if (it != cache_.end()) return it->second;
-
-    TTF_Font *f = font(size);
-    if (!f) return nullptr;
-
-    SDL_Surface *surface = TTF_RenderUTF8_Blended(f, value.c_str(), toColor(color));
-    if (!surface) return nullptr;
-
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer_, surface);
-    SDL_FreeSurface(surface);
-
-    if (cache_.size() > 600) {
-        for (auto &kv : cache_) SDL_DestroyTexture(kv.second);
-        cache_.clear();
-    }
-    cache_[key] = tex;
-    return tex;
-}
-
-void Ui::clear(uint32_t color) {
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    SDL_RenderClear(renderer_);
-}
-
-void Ui::rect(int x, int y, int w, int h, uint32_t color) {
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    SDL_Rect r{x, y, w, h};
-    SDL_RenderFillRect(renderer_, &r);
-}
-
-void Ui::rectOutline(int x, int y, int w, int h, uint32_t color, int thickness) {
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    for (int i = 0; i < thickness; ++i) {
-        SDL_Rect r{x + i, y + i, w - i * 2, h - i * 2};
-        SDL_RenderDrawRect(renderer_, &r);
-    }
-}
-
-void Ui::circle(int cx, int cy, int r, uint32_t color) {
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    for (int dy = -r; dy <= r; ++dy) {
-        int dx = (int)std::sqrt((double)(r * r - dy * dy));
-        SDL_RenderDrawLine(renderer_, cx - dx, cy + dy, cx + dx, cy + dy);
-    }
-}
-
-void Ui::ring(int cx, int cy, int r, int thickness, uint32_t color) {
-    circle(cx, cy, r, color);
-    // Punch the middle out by painting the backing colour is not possible here,
-    // so draw the ring as two arcs of horizontal spans instead.
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    int inner = r - thickness;
-    if (inner <= 0) return;
-    // redraw inner region in transparent-ish way is impossible; caller draws on
-    // a known background, so we approximate with an outline of the inner circle
-    for (int dy = -inner; dy <= inner; ++dy) {
-        int dx = (int)std::sqrt((double)(inner * inner - dy * dy));
-        SDL_RenderDrawPoint(renderer_, cx - dx, cy + dy);
-        SDL_RenderDrawPoint(renderer_, cx + dx, cy + dy);
-    }
-}
-
-void Ui::triangle(int x, int y, int w, int h, const char *dir, uint32_t color) {
-    SDL_Color c = toColor(color);
-    SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-    bool right = dir[0] == 'r';
-    bool left = dir[0] == 'l';
-    bool up = dir[0] == 'u';
-
-    if (left || right) {
-        for (int i = 0; i < w; ++i) {
-            int half = (h / 2) * (w - i) / (w > 0 ? w : 1);
-            int cx = right ? x + i : x + w - i;
-            SDL_RenderDrawLine(renderer_, cx, y + h / 2 - half, cx, y + h / 2 + half);
+bool LvAssets::onImageReady(const std::string &sized_url, const std::vector<unsigned char> &bytes) {
+    constexpr size_t image_limit = 64;
+    constexpr size_t byte_limit = 64 * 1024 * 1024;
+    if (!impl_ || !lv_is_initialized() || sized_url.empty() || bytes.empty() ||
+        bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+    try {
+        auto *rw = SDL_RWFromConstMem(bytes.data(), static_cast<int>(bytes.size()));
+        if (!rw) return false;
+        Surface surface(IMG_Load_RW(rw, 1), SDL_FreeSurface);
+        auto image = fromSurface(surface.get());
+        if (!image) {
+            logf("[lvassets] image decode failed: %s", IMG_GetError());
+            return false;
         }
-    } else {
-        for (int i = 0; i < h; ++i) {
-            int half = (w / 2) * (h - i) / (h > 0 ? h : 1);
-            int cy = up ? y + i : y + h - i;
-            SDL_RenderDrawLine(renderer_, x + w / 2 - half, cy, x + w / 2 + half, cy);
-        }
-    }
-}
-
-void Ui::pauseBars(int x, int y, int w, int h, uint32_t color) {
-    int bar = w / 3;
-    rect(x, y, bar, h, color);
-    rect(x + w - bar, y, bar, h, color);
-}
-
-void Ui::text(int x, int y, const std::string &value, int size, uint32_t color) {
-    if (value.empty()) return;
-    SDL_Texture *tex = texture(value, size, color);
-    if (!tex) return;
-    int w = 0, h = 0;
-    SDL_QueryTexture(tex, nullptr, nullptr, &w, &h);
-    SDL_Rect dst{x, y, w, h};
-    SDL_RenderCopy(renderer_, tex, nullptr, &dst);
-}
-
-void Ui::textRight(int right, int y, const std::string &value, int size, uint32_t color) {
-    text(right - textWidth(value, size), y, value, size, color);
-}
-
-void Ui::textCentered(int cx, int y, const std::string &value, int size, uint32_t color) {
-    text(cx - textWidth(value, size) / 2, y, value, size, color);
-}
-
-int Ui::textWidth(const std::string &value, int size) {
-    TTF_Font *f = font(size);
-    if (!f || value.empty()) return 0;
-    int w = 0, h = 0;
-    if (TTF_SizeUTF8(f, value.c_str(), &w, &h) != 0) return (int)value.size() * size / 2;
-    return w;
-}
-
-void Ui::textWrapped(int x, int y, int width, const std::string &value, int size, uint32_t color,
-                     int line_height) {
-    std::string line;
-    size_t i = 0;
-    int cursor_y = y;
-
-    while (i < value.size()) {
-        unsigned char c = (unsigned char)value[i];
-        size_t len = 1;
-        if ((c & 0xE0) == 0xC0) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0) len = 4;
-        if (i + len > value.size()) len = 1;
-
-        std::string ch = value.substr(i, len);
-        i += len;
-
-        if (ch == "\n") {
-            text(x, cursor_y, line, size, color);
-            cursor_y += line_height;
-            line.clear();
-            continue;
-        }
-
-        std::string candidate = line + ch;
-        if (!line.empty() && textWidth(candidate, size) > width) {
-            text(x, cursor_y, line, size, color);
-            cursor_y += line_height;
-            line = ch;
+        const SDL_Color accent = sampleAccent(surface.get());
+        const Impl::Image owned(std::move(image));
+        auto &store = *impl_;
+        auto item = store.images.find(sized_url);
+        Impl::Image retired;
+        if (item != store.images.end()) {
+            retired = std::exchange(item->second.image, owned);
+            store.image_bytes -= retired->descriptor()->data_size;
+            item->second.accent = accent;
+            store.recent.splice(store.recent.begin(), store.recent, item->second.recent);
         } else {
-            line = candidate;
+            auto recent = store.recent.insert(store.recent.begin(), sized_url);
+            try {
+                store.images.emplace(sized_url, Impl::CachedImage{owned, accent, recent});
+            } catch (...) {
+                store.recent.erase(recent);
+                throw;
+            }
         }
+        store.image_bytes += owned->descriptor()->data_size;
+        store.refresh(sized_url, owned);
+        if (retired) Impl::dropCache(*retired);
+        while (store.images.size() > image_limit || store.image_bytes > byte_limit) store.evictOldest();
+        return true;
+    } catch (const std::bad_alloc &) {
+        logf("[lvassets] insufficient memory for image");
+        return false;
     }
-
-    if (!line.empty()) text(x, cursor_y, line, size, color);
 }
 
-SDL_Texture *Ui::cachedImage(const std::string &key) {
-    auto it = images_.find(key);
-    return it == images_.end() ? nullptr : it->second;
-}
-
-SDL_Texture *Ui::textureFromMemory(const std::string &key,
-                                   const std::vector<unsigned char> &data) {
-    SDL_RWops *rw = SDL_RWFromConstMem(data.data(), (int)data.size());
-    if (!rw) return nullptr;
-    SDL_Surface *surface = IMG_Load_RW(rw, 1);
-    if (!surface) {
-        logf("[ui] image decode failed: %s", IMG_GetError());
-        return nullptr;
+std::unique_ptr<LvImage> LvAssets::makeQrImage(const std::vector<unsigned char> &matrix, int modules, int target_px) {
+    constexpr int quiet = 4;
+    constexpr int max_qr_modules = 177;
+    if (modules < 1 || modules > max_qr_modules || target_px < modules + 2 * quiet || target_px > 2048 ||
+        matrix.size() != static_cast<size_t>(modules) * modules) return {};
+    try {
+        auto image = std::unique_ptr<LvImage>(new LvImage(target_px, target_px));
+        std::fill(image->pixels_.begin(), image->pixels_.end(), 0xffffffffU);
+        const int scale = target_px / (modules + 2 * quiet);
+        const int offset = (target_px - modules * scale) / 2;
+        for (int y = 0; y < modules; ++y) {
+            for (int x = 0; x < modules; ++x) {
+                if (!matrix[y * modules + x]) continue;
+                for (int row = 0; row < scale; ++row) {
+                    auto *out = image->pixels_.data() + (offset + y * scale + row) * target_px + offset + x * scale;
+                    std::fill_n(out, scale, 0xff000000U);
+                }
+            }
+        }
+        return image;
+    } catch (const std::bad_alloc &) {
+        return {};
     }
-    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer_, surface);
-    SDL_FreeSurface(surface);
-    if (!tex) return nullptr;
-
-    if (images_.size() > 30) {
-        for (auto &kv : images_) SDL_DestroyTexture(kv.second);
-        images_.clear();
-    }
-    images_[key] = tex;
-    return tex;
-}
-
-void Ui::image(SDL_Texture *texture, int x, int y, int w, int h) {
-    if (!texture) return;
-    SDL_Rect dst{x, y, w, h};
-    SDL_RenderCopy(renderer_, texture, nullptr, &dst);
 }
 
 } // namespace ntv

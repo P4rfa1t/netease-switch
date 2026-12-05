@@ -30,18 +30,14 @@ std::vector<unsigned char> aesEcb(const unsigned char *key, const std::vector<un
     std::vector<unsigned char> out(buf.size());
     mbedtls_aes_context ctx;
     mbedtls_aes_init(&ctx);
-    if (encrypt) {
-        mbedtls_aes_setkey_enc(&ctx, key, 128);
-        for (size_t off = 0; off < buf.size(); off += 16) {
-            mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, buf.data() + off, out.data() + off);
-        }
-    } else {
-        mbedtls_aes_setkey_dec(&ctx, key, 128);
-        for (size_t off = 0; off < buf.size(); off += 16) {
-            mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_DECRYPT, buf.data() + off, out.data() + off);
-        }
+    int rc = encrypt ? mbedtls_aes_setkey_enc(&ctx, key, 128)
+                     : mbedtls_aes_setkey_dec(&ctx, key, 128);
+    for (size_t off = 0; rc == 0 && off < buf.size(); off += 16) {
+        rc = mbedtls_aes_crypt_ecb(&ctx, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
+                                   buf.data() + off, out.data() + off);
     }
     mbedtls_aes_free(&ctx);
+    if (rc != 0) return {};
     return out;
 }
 
@@ -62,10 +58,11 @@ std::string md5Hex(const std::string &data) {
     unsigned char digest[16];
     mbedtls_md5_context ctx;
     mbedtls_md5_init(&ctx);
-    mbedtls_md5_starts_ret(&ctx);
-    mbedtls_md5_update_ret(&ctx, (const unsigned char *)data.data(), data.size());
-    mbedtls_md5_finish_ret(&ctx, digest);
+    int rc = mbedtls_md5_starts_ret(&ctx);
+    if (rc == 0) rc = mbedtls_md5_update_ret(&ctx, (const unsigned char *)data.data(), data.size());
+    if (rc == 0) rc = mbedtls_md5_finish_ret(&ctx, digest);
     mbedtls_md5_free(&ctx);
+    if (rc != 0) return {};
 
     static const char digits[] = "0123456789abcdef";
     std::string out;
@@ -105,6 +102,7 @@ std::string cacheKey(const std::vector<std::pair<std::string, std::string>> &par
     std::vector<unsigned char> cipher =
         aesEcb((const unsigned char *)")(13daqP@ssw0rd~", in, true);
 
+    if (cipher.empty()) return {};
     size_t olen = 0;
     std::string out(((cipher.size() + 2) / 3) * 4 + 1, '\0');
     if (mbedtls_base64_encode((unsigned char *)out.data(), out.size(), &olen, cipher.data(),
@@ -117,6 +115,7 @@ std::string cacheKey(const std::vector<std::pair<std::string, std::string>> &par
 
 std::string eapiEncrypt(const std::string &inner_path, const std::string &json) {
     std::string digest = md5Hex(std::string("nobody") + inner_path + "use" + json + "md5forencrypt");
+    if (digest.empty()) return {};
     std::string plain = inner_path + kSplit + json + kSplit + digest;
 
     std::vector<unsigned char> in(plain.begin(), plain.end());
@@ -126,18 +125,22 @@ std::string eapiEncrypt(const std::string &inner_path, const std::string &json) 
 }
 
 bool eapiDecrypt(const std::string &raw, std::string &out) {
+    out.clear();
     if (raw.empty() || raw.size() % 16 != 0) return false;
-    if (raw[0] == '{' || raw[0] == '[') return false;
 
     std::vector<unsigned char> in(raw.begin(), raw.end());
     std::vector<unsigned char> plain = aesEcb((const unsigned char *)kEapiKey, in, false);
     if (plain.empty()) return false;
 
-    unsigned char pad = plain.back();
-    if (pad >= 1 && pad <= 16) plain.resize(plain.size() - pad);
-
+    const auto pad = plain.back();
+    if (pad < 1 || pad > 16 || pad > plain.size() ||
+        !std::all_of(plain.end() - pad, plain.end(), [pad](unsigned char b) { return b == pad; })) {
+        return false;
+    }
+    plain.resize(plain.size() - pad);
+    if (plain.empty() || (plain[0] != '{' && plain[0] != '[')) return false;
     out.assign(plain.begin(), plain.end());
-    return !out.empty() && (out[0] == '{' || out[0] == '[');
+    return true;
 }
 
 } // namespace ntv::crypto

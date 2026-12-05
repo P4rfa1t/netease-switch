@@ -1,106 +1,91 @@
 # netease-switch
 
-网易云音乐的非官方 Nintendo Switch 原生客户端，用 libnx + SDL2 从零实现，不依赖 Android 或任何运行时。
-
-> **免责声明**：本项目与网易、任天堂均无关联，不分发网易云官方 APK、图标或任何版权内容。
-> 它通过音乐网页端使用的非公开接口访问用户自己的账号，仅供个人学习与自用。接口随时可能变更或失效。
+网易云音乐的非官方 Nintendo Switch 原生客户端。基于网易云音乐 TV 1.1.80 的接口和交互组织，使用 C++17、libnx、LVGL v9.2.2 和项目自绘资源。项目与网易、任天堂无关联。
 
 ## 功能
 
-- 网易云 App 扫码登录，Cookie 保存在 SD 卡，下次启动自动登录
-- 每日推荐、我的歌单、我喜欢的、最近播放、排行榜、推荐歌单、歌单详情、歌曲搜索
-- 红心 / 取消喜欢当前歌曲
-- 专辑封面（播放栏缩略图和歌词页大图）
-- 音质切换，选择会保存在 SD 卡
-- MP3 / FLAC 播放（`dr_mp3` / `dr_flac`），暂停、切歌、进度跳转、音量调节
-- LRC 歌词滚动显示
-- 全手柄操作，适配底座与掌机模式
+- **推荐**匿名直进首页。居中四标签、当前歌曲或账号胶囊、音质·音效·模式状态和设置构成满宽顶栏。分块横滑支持 Banner、特色入口、满铺封面卡、整行入队的歌曲卡及续播大卡。登录后加载个性化首页及 `cursor` / `next` 分页，首屏失败时可回退公共六区块接口。
+- **发现**提供精选、心动模式、排行榜、新歌速递和 20 个歌单分类。心动通过 `unPlaySongIds` 多轮补足，新歌速递一次获取最多 100 首并在本地轮换。两类均可播放全部和按 `X` 换一批。专辑、歌单、播单和榜单使用封面布局，私人 FM 入口单独获取歌曲。
+- **我的**显示圆形头像、昵称、UID、VIP、登录或退出和设置，使用账号画像取色。英雄区按指示点轮播 Banner、续播及日推。最近播放、我喜欢的、我的歌单、关注歌手（兼容 `user/follow/users/mixed/get/v2` 与 `artist/sublist` 回退）、收藏专辑和收藏播单使用双层封面与分类图标。歌单子页分创建和收藏。
+- **搜索**使用 Switch 系统键盘和服务端默认热词，支持清空本地搜索历史。单曲、歌手、歌单通过 `cloudsearch/pc` 获取封面和结果，每页 50 条，按总数和 300 条上限翻页。
+- **详情与播放**支持歌单、日推、专辑、歌手热门、播单、最近播放和私人 FM。详情每页双列 8 首，含缩略封面、当前曲红标、日推日期徽章和紧凑播控。全屏有黑胶、沉浸黑胶和纯歌词三种样式，支持旋转唱片、滑动进度条及八键播控。音质切换采用居中弹窗选择，确认后于下次切歌或起播生效，不打断当前播放。播放模式支持顺序播放、单曲循环、随机播放与心动模式四态循环，心动模式自动续补推荐曲目。沉浸底栏可在 8 秒后自动隐藏，纯歌词支持 YRC 累进逐字高亮、翻译、罗马音、迷你唱片及「纯净模式」（隐藏顶栏与播控并居中放大歌词，任意按键或触屏恢复）。
+- **音效与缓存**支持 22 套十段 EQ（带峰值软限幅）和 10 套 Freeverb 混响，播放中可实时切换，均经频响与混响尾音测试确认生效。设置有三标签、五档默认音质、播放模式与样式、自动隐藏、歌词选项、缓存统计、清理和账号操作。歌曲整文件缓存上限 512 MiB / 400 首，可从头离线播放，取流失败时也可用本地文件恢复断点。
+- **账号与本地记录**在顶栏、我的页或「设置 → 关于与账号」打开扫码登录。应用合并本地和账号最近播放并按歌曲 ID 去重，播放中每 5 秒及退出时保存断点。播放不足 3 秒或距已知结尾不足 5 秒会清除断点。
 
-## 安装
+## 安装和使用
 
-1. 一台已运行 Atmosphère 等自制固件的 Switch（能启动 `.nro`）。
-2. 自行构建（见下文「构建」），或从 GitHub Actions 的构建产物下载 `netease-switch.nro`，放到 `sd:/switch/`。
-3. 在 hbmenu（相册）里启动。
-4. 首次启动会显示二维码，用手机网易云音乐 App 扫码并在手机上确认。
+1. 构建或下载 `netease-switch.nro`，放到 SD 卡的 `switch/` 目录。
+2. 在 hbmenu 中启动，直接浏览推荐、发现和搜索。
+3. 需要日推、红心或账号收藏时，选「立即登录」，使用手机网易云音乐 App 扫码确认。无账号时可按 `B` 返回继续浏览。
 
-运行数据（Cookie、日志）保存在 `sd:/switch/netease-switch/`：
+运行时数据位于 `sdmc:/switch/netease-switch/`。
 
 | 文件 | 用途 |
 | --- | --- |
-| `cookies.json` | 登录 Cookie，删除即可退出登录 |
-| `cookie.txt` | 可选。扫码登录被风控拦截时，手动粘贴浏览器里的 Cookie（`MUSIC_U=...; __csrf=...`），启动时优先读取 |
-| `last.log` | 最近一次运行的日志，反馈问题时请附上 |
+| `settings.tsv` | 音质、模式（含心动模式）、下次切歌音质刷新标记、播放样式、自动隐藏底栏、歌词显示、EQ 和混响。兼容旧 `quality.txt`。 |
+| `cache/<song_id>.bin` | 已下载的完整音频。缓存命中时音质入口显示「缓存」，弹窗选定新音质后下次切歌或起播优先按新音质取流（离线时仍回退本地缓存）。 |
+| `recent.tsv`、`resume.tsv` | 本地最近播放及最近一首的可续播断点。 |
+| `search_history.txt` | 最近 12 条去重搜索词。 |
+| `music_u.txt`、`cookie.txt` | 应用保存的会话和可选手动导入文件。退出账号会清除应用保存的会话。手动导入文件仍存在时，下次启动可重新导入。请勿分享登录凭证。 |
+| `device_id.txt`、`last.log` | 本地设备标识和运行日志。 |
 
-## 操作
+## 按键
 
-| 按键 | 功能 |
+| 输入 | 操作 |
 | --- | --- |
-| 十字键 / 摇杆 | 列表移动、切换标签 |
-| A | 确认 / 播放 |
-| B | 返回 / 关闭歌词 |
-| X | 播放 / 暂停 |
-| Y | 显示或隐藏歌词 |
-| L / R | 上一首 / 下一首 |
-| ZL / ZR | 音量 -/+ |
-| + | 收起 / 展开侧边栏（触屏点侧栏右上角也可） |
-| - | 切换播放模式（顺序 / 单曲 / 随机） |
-| R3 | 红心 / 取消喜欢当前歌曲（底部也有触屏按钮） |
-| L3 | 切换音质（128K / 192K / 320K / 无损，底部也有触屏按钮） |
-| 触屏 | 点按标签或歌曲播放；列表拖动滚动；底部按钮播放/暂停、歌词、进度跳转；登录页「刷新二维码」 |
+| 十字键 / 左摇杆 | 移动焦点。详情左右换列和翻页。播放页按下进入播控，按上回到进度条，左右回退或快进 10 秒；纯歌词页焦点在进度条时按上进入纯净模式。 |
+| A / B | 确认、呼出键盘或播放所选歌曲 / 返回上一层、关闭音质弹窗或队列。扫码页按 `A` 刷新二维码。 |
+| X / Y | 播放暂停，发现的心动与新歌区换一批 / 打开播放页或切换播放样式。 |
+| L / R | 上一首 / 下一首。 |
+| ZL / ZR | 降低 / 提高音量。 |
+| L3 / R3 | 打开音质选择弹窗（下次切歌生效） / 喜欢或取消喜欢。 |
+| + / − | 刷新浏览页或开关播放队列 / 切换顺序、单曲循环、随机或心动模式。 |
+| 触屏 | 点按控件和卡片，横滑标签或推荐行，纵滚列表，滑动详情曲目区翻页，点按或拖动进度条；纯歌词页点按「纯净模式」或歌词区进入纯净模式。 |
 
-歌单页里左右方向键是 ±10 秒跳转。
-
-## 关于 NSP
-
-可以生成，但**不能直接靠 `make` 得到可用的安装包**：
-
-- devkitPro 模板里的 `.nsp` 规则（`make CONFIG_JSON=...`）只是把 `main` + `main.npdm` 打成一个 ExeFS PFS0，没有 control NCA、图标和 RomFS，官方注释也写明它是给 sysmodule 用的。
-- 真正能从 HOME 菜单启动的 homebrew NSP 需要用 `hacBrewPack` / `hacPack` 把 NRO 重新打成 Program / Control / Meta NCA，而这类工具需要主机的 `prod.keys`（版权密钥），不能随仓库分发。
-- 安装 NSP 还需要签名补丁（sigpatch），并且比 `.nro` 更容易触发账号风险。因此本项目默认只发布 `.nro`。
-
-如果确实需要桌面图标，推荐用社区的 NSP forwarder 工具，指向 `sd:/switch/netease-switch.nro`，不必重新打包程序本体。
+沉浸黑胶底栏隐藏或纯歌词进入纯净模式后，任意按键或触摸可恢复控制栏。音质弹窗打开时，上下选择，按 `A` 确认（下次切歌生效），`B` 取消。队列打开时，上下选曲，按 `A` 播放，`B` 关闭。
 
 ## 构建
 
-官方 devkitPro 镜像已经包含全部依赖：
+Windows PowerShell 干净构建命令如下。
 
-```bash
-docker run --rm -v "$PWD:/work" -w /work devkitpro/devkita64:latest \
-  bash -lc 'export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:$PATH; make -j$(nproc)'
+```powershell
+docker run --rm -v C:/Users/P4rfa1t/Documents/NeteaseTV:/work -w /work devkitpro/devkita64:latest bash -lc 'export DEVKITPRO=/opt/devkitpro; export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:$PATH; make clean && make -j8'
 ```
 
-本机安装 devkitPro 时需要的包：
+增量构建只运行 `make -j8`。本地 devkitPro 需要 libnx 和这些 Switch portlibs。
 
 ```bash
-pacman -S switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-curl switch-mbedtls
+pacman -S switch-sdl2 switch-sdl2_image switch-freetype switch-harfbuzz switch-curl switch-mbedtls switch-ffmpeg
 ```
 
-产物为仓库根目录的 `netease-switch.nro`（内含 romfs 里的 CA 证书）。
+本轮 Windows g++ 单测通过，覆盖 253 种 EQ 与混响组合的频响增益/混响尾音/软限幅、歌曲缓存和 YRC/LRC。Switch Docker 干净构建退出 `0`，`-Wall` 下零错误、零警告。AArch64 ELF、NRO 结构和 RomFS 内容已独立核验。新 `netease-switch.nro` 为 24,686,659 字节，SHA-256 为 `c57da6ffec46bf259c715941bf573046972f6a2ad3673eddfb335dbf7161da0f`。 [验证记录](handoff.md) · [真机验收清单](TODO.md)
 
-## 实现说明
+## 架构
 
-- **请求加密**：`source/crypto.cpp` 复刻网页端 `weapi` 方案（两次 AES-128-CBC + 1024 位 RSA，无填充、密钥反转），参数经 mbedTLS 计算。
-- **网络**：`source/http.cpp` 基于 switch-curl，手动维护 Cookie；TLS 使用仓库内置的 Mozilla CA 包（`romfs/cacert.pem`）。
-- **播放**：音频下载到内存后交给 `dr_mp3` / `dr_flac` 解码，经环形缓冲送入 SDL 音频设备；按文件采样率重开设备，不做重采样。
-- **界面**：SDL2 + SDL2_ttf，字体直接取自系统共享字体（`pl` 服务），不打包任何字体文件。
-- **二维码**：Nayuki QR Code generator。
+- API 使用专用 1 MiB 工作线程和独立 HTTP 客户端。主线程逐帧消费结果，浏览、取流和会话各有序号或代次。播放、封面与歌词分别在独立线程处理。
+- 认证 `eapi` 请求启用 HTTPS 和 RomFS CA 校验，关闭自动重定向。公共接口支持匿名浏览，歌曲可播性、音质与账号内容由服务端决定。
+- LVGL 以 1280×720 逻辑分辨率局部刷新到 SDL2。FreeType 从 Switch 共享字体提供中文字形。动态封面按可见性下载，由 `LvAssets` 管理图片绑定和 LRU。播放队列和在浏览的曲目列表分别保存。
+- 音频线程使用 `dr_mp3` / `dr_flac` 和 FFmpeg 解码。交错立体声 S16 在写入 SDL 播放缓冲前经过可旁路的 DSP，处理过程使用定长滤波器和延迟线。缓存完整下载经 `.part` 提交，启动清残片，按最后使用时间淘汰。歌词线程将时间轴解析为行和字，主线程按播放位置更新显示。
 
 ## 已知限制
 
-- 音质取决于账号权限和歌曲本身，未登录一般只能拿到较低码率；VIP/版权受限歌曲会提示无法播放。
-- 没有封面、缓存、后台播放、下载和歌单编辑，后续版本再说。
-- 网易云网页接口不是公开 API，改动后需要同步更新 `source/api.cpp`。
-- 只在 Ryujinx/真机的基本流程上验证过，长时间播放稳定性尚未验证。
+- Switch 端仅播放音频，点击视频卡片会显示提示。
+- 最近播放可读取账号记录，应用新增记录和断点保存在本地。清除本地记录后，本次会话隐藏已合并的服务端记录。
+- 后台播放、手动文件导出、歌单编辑和跨端进度同步属于后续范围。掌机和底座体验以及各账号权限待真机验证。
 
 ## 第三方组件
 
-| 组件 | 许可 |
+| 组件 | 用途与许可 |
 | --- | --- |
-| [nlohmann/json](https://github.com/nlohmann/json) | MIT |
-| [dr_libs](https://github.com/mackron/dr_libs) | Public Domain / MIT-0 |
-| [QR Code generator](https://github.com/nayuki/QR-Code-generator) | MIT |
-| [curl CA bundle](https://curl.se/ca/) | MPL 2.0 |
+| [libnx](https://github.com/switchbrew/libnx) | Switch Homebrew 系统接口，ISC |
+| [LVGL v9.2.2](https://github.com/lvgl/lvgl) | 界面组件、布局和动画，MIT |
+| [FreeType](https://freetype.org/) | 字体光栅化，FTL / GPLv2 |
+| [SDL2](https://github.com/libsdl-org/SDL)、[SDL2_image](https://github.com/libsdl-org/SDL_image) | 帧呈现、音频输出与图像解码，zlib |
+| [curl](https://curl.se/)、[Mozilla CA bundle](https://curl.se/ca/) | 网络、TLS 与 CA 证书，curl / MPL 2.0 |
+| [mbedTLS](https://github.com/Mbed-TLS/mbedtls) | 请求加密，遵循所用版本的许可 |
+| [FFmpeg](https://ffmpeg.org/) | 容器解析、音频解码和重采样，按实际链接配置适用相应许可 |
+| [nlohmann/json](https://github.com/nlohmann/json) | JSON，MIT |
+| [dr_libs](https://github.com/mackron/dr_libs) | MP3 与 FLAC，Public Domain / MIT-0 |
+| [QR Code generator](https://github.com/nayuki/QR-Code-generator) | 登录二维码，MIT |
 
-## 许可
-
-本项目代码以 MIT 许可发布，见 [LICENSE](LICENSE)。
+项目自有代码使用 [MIT](LICENSE) 许可。分发二进制时须满足实际链接组件的许可要求。

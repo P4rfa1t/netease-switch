@@ -1,0 +1,85 @@
+#ifndef LV_CONF_H
+#define LV_CONF_H
+
+#if 1
+
+/* Switch uses little-endian ARGB8888 for the SDL presentation texture. */
+#define LV_COLOR_DEPTH 32
+#define LV_DEF_REFR_PERIOD 16
+#define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
+#define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
+#define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
+#define LV_USE_OS LV_OS_NONE
+
+#define LV_USE_DRAW_SW 1
+#define LV_DRAW_SW_DRAW_UNIT_CNT 1
+#define LV_DRAW_SW_COMPLEX 1
+#define LV_USE_DRAW_SW_COMPLEX_GRADIENTS 1
+#define LV_DRAW_SW_SUPPORT_ARGB8888 1
+#define LV_DRAW_SW_SUPPORT_XRGB8888 1
+#define LV_DRAW_SW_SUPPORT_A8 1
+#define LV_DRAW_SW_SUPPORT_RGB565 0
+#define LV_DRAW_SW_SUPPORT_RGB565A8 0
+#define LV_DRAW_SW_SUPPORT_RGB888 0
+#define LV_DRAW_SW_SUPPORT_L8 0
+#define LV_DRAW_SW_SUPPORT_AL88 0
+#define LV_DRAW_SW_SUPPORT_I1 0
+
+/* Keep ARGB8888 rows packed for SDL_UpdateTexture, including partial flushes. */
+#define LV_DRAW_BUF_STRIDE_ALIGN 4
+#define LV_DRAW_BUF_ALIGN 8
+#define LV_CACHE_DEF_SIZE 0
+#define LV_IMAGE_HEADER_CACHE_DEF_CNT 0
+
+#define LV_USE_FLEX 1
+#define LV_USE_GRID 1
+#define LV_USE_THEME_DEFAULT 1
+#define LV_FONT_MONTSERRAT_14 1
+#define LV_FONT_DEFAULT &lv_font_montserrat_14
+
+/* SDL2 and SDL2_image are supplied by the application. */
+#define LV_USE_SDL 0
+#define LV_USE_DRAW_SDL 0
+#define LV_USE_X11 0
+#define LV_USE_WAYLAND 0
+#define LV_USE_LINUX_FBDEV 0
+#define LV_USE_LINUX_DRM 0
+#define LV_USE_EVDEV 0
+#define LV_USE_NUTTX 0
+#define LV_USE_WINDOWS 0
+#define LV_USE_OPENGLES 0
+#define LV_USE_FREETYPE 0
+#define LV_USE_TINY_TTF 0
+#define LV_USE_VECTOR_GRAPHIC 0
+#define LV_USE_THORVG_INTERNAL 0
+#define LV_USE_THORVG_EXTERNAL 0
+#define LV_USE_RLOTTIE 0
+#define LV_USE_FFMPEG 0
+#define LV_USE_LODEPNG 0
+#define LV_USE_LIBPNG 0
+#define LV_USE_LIBJPEG_TURBO 0
+#define LV_USE_TJPGD 0
+#define LV_USE_BMP 0
+#define LV_USE_GIF 0
+#define LV_USE_RLE 0
+#define LV_USE_LZ4_INTERNAL 0
+#define LV_USE_LZ4_EXTERNAL 0
+#define LV_USE_QRCODE 0
+#define LV_USE_BARCODE 0
+
+#define LV_BUILD_EXAMPLES 0
+#define LV_USE_DEMO_WIDGETS 0
+#define LV_USE_DEMO_KEYPAD_AND_ENCODER 0
+#define LV_USE_DEMO_BENCHMARK 0
+#define LV_USE_DEMO_RENDER 0
+#define LV_USE_DEMO_STRESS 0
+#define LV_USE_DEMO_MUSIC 0
+#define LV_USE_DEMO_FLEX_LAYOUT 0
+#define LV_USE_DEMO_MULTILANG 0
+#define LV_USE_DEMO_TRANSFORM 0
+#define LV_USE_DEMO_SCROLL 0
+#define LV_USE_DEMO_VECTOR_GRAPHIC 0
+
+#endif
+
+#endif /* LV_CONF_H */
