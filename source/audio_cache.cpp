@@ -18,6 +18,14 @@ namespace {
 
 constexpr size_t io_chunk_size = 256 * 1024;
 
+struct DirCloser {
+    void operator()(DIR *dir) const noexcept { ::closedir(dir); }
+};
+
+struct FileCloser {
+    void operator()(FILE *file) const noexcept { std::fclose(file); }
+};
+
 uint64_t songFileId(std::string_view name, std::string_view suffix) {
     if (name.size() <= suffix.size() || name.substr(name.size() - suffix.size()) != suffix)
         return 0;
@@ -53,7 +61,7 @@ std::string AudioCache::path(uint64_t id) const {
 
 std::vector<AudioCache::Entry> AudioCache::scan(bool clean_artifacts, bool recover_backups) const {
     std::vector<Entry> entries;
-    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(directory_.c_str()), closedir);
+    std::unique_ptr<DIR, DirCloser> dir(opendir(directory_.c_str()));
     if (!dir) return entries;
     while (const auto *item = readdir(dir.get())) {
         const std::string_view name(item->d_name);
@@ -155,7 +163,7 @@ bool AudioCache::read(uint64_t id, std::vector<unsigned char> &out, const std::a
     const auto name = path(id);
     const auto bytes = fileSize(name);
     if (bytes < minimum_bytes || bytes > maximum_bytes_ || bytes > out.max_size()) return false;
-    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(name.c_str(), "rb"), fclose);
+    std::unique_ptr<FILE, FileCloser> file(fopen(name.c_str(), "rb"));
     if (!file) return false;
     out.resize(static_cast<size_t>(bytes));
     for (size_t offset = 0; offset < out.size();) {

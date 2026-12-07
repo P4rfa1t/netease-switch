@@ -11,7 +11,8 @@
 
 - 本轮 Windows UCRT64 g++ 严格复跑前台 **21 组**、后台 **14 组**，共 **35 组通过**。两套均以 `-std=gnu++17 -O2 -Wall -Wextra -Werror -pthread` 编译，后台另链接 `-lcrypto`。前台覆盖 TV 专辑游标及回退、二维焦点、设置说明滚动、FM 批次、热词、息屏及原子写入。后台覆盖 IPC、混合队列、心动滑动窗口、断点、MP3、eAPI 和流缓冲。 [复跑命令](README.md#构建和测试)
 - 复验了工作区现有的三目标交叉构建产物。三个 ELF 为小端 AArch64 ELF64。主程序的 `NRO0`、`ASET`、图标、NACP 和 RomFS 区段通过检查。NSP 的 `main.npdm` 与独立文件一致，ACI0 和 ACID 均为数值优先级 **24–63** 并允许 `svcUnmapTransferMemory (0x52)`。后台 ELF 的已分配段合计 2,652,923 字节，低于 2.75 MiB。浮层含 `MOD0`、`LNY2`，尾部为 `ULTR`。
-- 本轮 Docker Desktop Linux 引擎管道不可用，三目标干净重编、编译输出复验和 GitHub Actions 实跑待记录。下表是本地现有文件的校验值。主 NRO 现有 NACP 仍显示 `0.1.0`，正式发布构建将由 tag 覆盖版本号。
+- GitHub Actions 的 `build-switch` 用时 1 分 21 秒通过三目标干净构建、NPDM/OVL 校验和 SD ZIP 打包。`host-tests` 首跑发现 Ubuntu 缺少 SDL2 开发头文件，以及 glibc 的 `closedir` 和 `fclose` 函数指针触发 GCC 的 `-Werror=ignored-attributes`。两条工作流已补齐 `libsdl2-dev`，音频缓存已改用函数对象释放句柄，待 Ubuntu 复跑。
+- 下表是本地保留的构建产物校验值。主 NRO 的 NACP 显示 `0.1.0`，正式发布构建由 tag 覆盖版本号。
 
 | 工作区产物 | 字节 | SHA-256 |
 | --- | ---: | --- |
