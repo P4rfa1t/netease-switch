@@ -1,27 +1,24 @@
 # netease-switch
 
-网易云音乐的非官方 Nintendo Switch 原生客户端。基于网易云音乐 TV 1.1.80 的接口和交互组织，使用 C++17、libnx、LVGL v9.2.2 和项目自绘资源。项目与网易、任天堂无关联。
+面向 Nintendo Switch Homebrew 的非官方网易云音乐原生客户端。`v1.0.0` 参考网易云音乐 TV 1.1.80 的交互与接口，使用 C++17、libnx、LVGL v9.2.2、FreeType、SDL2 和 FFmpeg，界面图标由项目自绘。项目与网易、任天堂无关联。
 
 ## 功能
 
-- **推荐**匿名直进首页。居中四标签、当前歌曲或账号胶囊、音质·音效·模式状态和设置构成满宽顶栏。播放中的胶囊以四根音频律动条和旋转迷你封面显示当前歌曲。分块横滑支持特色入口、满铺封面卡及整行入队的歌曲卡。「继续播放」和日推横栏采用左侧方形封面、右侧文字的紧凑卡片。登录后加载个性化首页及 `cursor` / `next` 分页，首屏失败时可回退公共六区块接口。
-- **发现**提供精选、心动模式、排行榜、新歌速递和 21 个歌单分类，含「氛围漫游」。心动通过 `unPlaySongIds` 多轮补足，新歌速递一次获取最多 100 首并在本地轮换。两类均可播放全部和按 `X` 换一批。专辑、歌单、播单和榜单使用封面布局，私人 FM 入口单独获取歌曲。
-- **我的**显示圆形头像、昵称、UID、服务端返回的 VIP 权益摘要、登录或退出和设置，使用账号画像取色。英雄区按指示点轮播 Banner、续播及日推。日推显示首曲方形封面、歌曲名和推荐曲数，数据加载后更新。最近播放、我喜欢的、我的歌单、关注歌手（兼容 `user/follow/users/mixed/get/v2` 与 `artist/sublist` 回退）、收藏专辑和收藏播单使用双层封面与分类图标。关注歌手按游标加载，收藏专辑和播单按页追加。歌单子页分创建和收藏。「音乐云盘」可分页浏览并播放上传的歌曲。
-- **搜索**使用 Switch 系统键盘，支持清空本地搜索历史。空白搜索页最多展示 10 条热搜，手柄按 A 或触屏点按即可搜索。搜索框保留服务端默认词提示。默认的「综合」以双列显示歌手和单曲，十字键上下可跨区移动。单曲、歌手、歌单标签每页 50 条，按总数和 300 条上限翻页。
-- **详情与播放**支持歌单、日推、专辑、歌手热门、播单、最近播放、私人 FM 和音乐云盘。长歌单按曲目 ID 补全，播单节目和云盘可加载更多。详情每页双列 8 首，含缩略封面、当前曲红标、VIP 标识、无版权灰显、日推日期徽章和紧凑播控。全屏有黑胶、沉浸黑胶、纯歌词和落屏封面四种样式，共享纯净模式、进度条及九键播控。落屏封面显示全屏封面、居中歌名和歌手、双行歌词，可在上下栏之间横滑切歌。沉浸黑胶可在闲置 8 秒后自动进入纯净模式并下移歌名和歌词。普通黑胶和纯歌词切换纯净模式时保持歌词视口与高亮位置。播放页左上角保留返回按钮，切换样式时以短提示显示样式名。两种黑胶都有切歌过渡和触屏拖盘。黑胶和纯歌词支持点歌词跳转，手动滚动后会自动回中。纯歌词支持 YRC 逐字高亮、翻译与罗马音，点右下角迷你唱片切回黑胶。四种样式支持从歌手名进入歌手页，多歌手弹出选择，缺失 ID 时经 `v3/song/detail` 回填。标准、较高、极高、无损、高解析度无损、高清臻音、沉浸环绕声和超清母带在下次切歌或起播时生效，播放时提示音质回退。进度条标出有效的副歌区间。「更多」提供定时关闭、加入歌单、不喜欢，私人 FM 还提供跳过。登录后自然播完或实际播放满 30 秒切歌会在后台上报听歌打卡。播放模式支持顺序、单曲循环、随机和心动，心动队列临近尾部时自动续补。
-- **黑屏听歌**可从播放页点「息屏」或向下推右摇杆进入。「设置 → 播放 → 自动息屏」可选关闭、1 分钟、3 分钟或 5 分钟，默认关闭。短提示淡出后暂停界面刷新，掌机在背光服务可用时关闭背光，底座保留全黑遮罩。音频继续播放，可用手柄盲操。
-- **音效与缓存**支持 22 套十段 EQ（带峰值软限幅）和 10 套 Freeverb 混响，全屏与详情底栏的滑杆图标（位于播放样式和队列之间）及黑胶状态胶囊可打开 EQ 和混响双标签弹窗，选中后即时生效并保存，可连续试听。首页左上角「正在播放」胶囊显示四根随音频变化的律动条与旋转迷你封面。「设置 → 存储 → 管理已缓存歌曲」按最近使用顺序列出歌曲及大小，点击一首即可从该曲开始离线播放，按 `X` 或点「删除」移除该曲。歌曲整文件缓存上限 512 MiB / 400 首，取流失败时也可用本地文件恢复断点。
-- **账号与本地记录**在顶栏、我的页或「设置 → 关于与账号」打开扫码登录。应用合并本地和账号最近播放并按歌曲 ID 去重，播放中每 5 秒及退出时保存断点。播放不足 3 秒或距已知结尾不足 5 秒会清除断点。
-
-从播放页进入歌手热门后，按 `B` 逐级返回会恢复原详情的页码和焦点。跨午夜后打开每日推荐会重新拉取。歌曲缓存解码失败时自动删除，切换音质后成功下载并解码的整曲可覆盖旧缓存，写盘与播音并行。设置、最近播放、断点和搜索历史使用可恢复的文件替换。
-
-掌机退出息屏时会自动重试背光恢复。缓存曲目中途解码报错也会被剔除。后台交接后手动恢复前台播放，曲终会继续自动切歌。
+- **四种播放样式**支持黑胶、沉浸黑胶、纯歌词和落屏封面，共用进度条、九键播控和纯净模式。沉浸黑胶可在闲置 8 秒后自动进入纯净模式，歌名和歌词下移，为唱片留出间距。普通黑胶和纯歌词切换纯净模式时保持歌词视口和高亮位置。两种黑胶有唱臂抬落、切歌过渡和触屏拖盘，落屏封面也支持左右划切歌。音乐播放时，首页左上角显示由 PCM 驱动的四根实时律动条和旋转迷你封面。
+- **黑屏听歌（息屏模式）**可在播放页点「息屏」或向下推右摇杆。提示淡出后提交全黑遮罩并暂停界面刷新，掌机和 OLED 在 `lbl` 可用时关闭物理背光，底座保留全黑画面。双击或按 `A/B/+/-` 点亮，息屏时可用 `L/R` 切歌、`X` 播放或暂停、`ZL/ZR` 调音量。HOME 焦点切换、插拔底座、休眠恢复和退出时会自动恢复背光。「设置 → 播放 → 自动息屏」可选关闭、1 分钟、3 分钟或 5 分钟。
+- **TV 1.1.80 核心浏览**支持匿名推荐、登录后个性化首页和按游标续页。发现含排行榜、新歌速递、心动和「氛围漫游」。我的页含日推、最近播放、我喜欢的、创建及收藏歌单、关注歌手、收藏专辑与播单、音乐云盘和 VIP 权益摘要。搜索使用 Switch 系统键盘，提供最多 10 条热搜、搜索联想词、综合结果和分类分页，也可清空本地搜索历史。
+- **详情和账号操作**支持从播放页选择歌手，查看简介和「热门歌曲」「专辑」双标签。长歌单按服务端曲目 ID 分批补全，歌手专辑、播单、云盘、关注和收藏列表按接口分页。双列详情可用十字键跨行、跨列及翻页，按 `B` 返回时恢复上一级页码和焦点。网易云音乐 App 扫码登录，换号时隔离各账号的会话和请求结果。支持收藏或取消收藏歌单、创建歌单、增删自建歌单歌曲、红心和标记不喜欢。
+- **播放和音效**支持私人 FM 批次自动续补、跳过和移入垃圾桶，以及顺序、单曲循环、随机和心动四种模式。前台有八档音质，由标准、较高、极高、无损、高解析度无损、高清臻音、沉浸环绕声到超清母带，按服务端可用音质自动回退并提示。支持 22 套十段 EQ、10 套实时混响、进度条副歌高潮区间、定时关闭、YRC 逐字歌词及翻译和罗马音。登录后自然播完或实际播放满 30 秒切歌时后台上报听歌打卡。
+- **离线缓存和续播**缓存完整音频，上限 512 MiB / 400 首，可在「设置 → 存储」查看缓存大小、离线播放和删除单曲。解码失败的缓存会移除，音质刷新后可替换旧缓存。本地最近播放按歌曲去重，断点在播放时每 5 秒及退出前保存。设置、最近播放、断点和搜索记录支持中断恢复。
+- **后台边玩边听**通过 `sys-netease` 播放本地 MP3 或最多 128 首的交接混合队列，通过 Ultrahand 浮层 `netease.ovl` 启停服务、设置开机自启或控制播放。 [后台安装和使用](#后台播放)
 
 ## 安装和使用
 
-1. 构建或下载 `netease-switch.nro`，放到 SD 卡的 `switch/` 目录。
+1. 从 GitHub Releases 下载 `netease-switch.nro`，或自行构建，再放到 SD 卡的 `switch/` 目录。使用后台功能时，可直接将 `netease-switch-v1.0.0-sd.zip` 解压到 SD 卡根目录。 [GitHub Releases](https://github.com/P4rfa1t/netease-switch/releases)
 2. 在 hbmenu 中启动，直接浏览推荐、发现和搜索。
 3. 需要日推、红心或账号收藏时，选「立即登录」，使用手机网易云音乐 App 扫码确认。无账号时可按 `B` 返回继续浏览。
+
+设置页提供「播放」「按键说明」「关于与账号」「存储」四个标签。「按键说明」支持手柄逐行导航和触屏纵向滚动。
 
 运行时数据位于 `sdmc:/switch/netease-switch/`。
 
@@ -40,7 +37,7 @@
 | --- | --- |
 | 十字键 / 左摇杆 | 移动焦点。详情左右换列和翻页。播放页按下进入播控，按上回到进度条，左右回退或快进 10 秒；黑胶、沉浸黑胶和落屏封面在进度条焦点时按上聚焦歌手入口，纯歌词页按上进入纯净模式（右摇杆向上聚焦迷你唱片卡歌手入口）。 |
 | A / B | 确认、呼出键盘或播放所选歌曲 / 返回上一层、关闭弹窗或队列。扫码页按 `A` 刷新二维码。 |
-| X / Y | 播放暂停，发现的心动与新歌区换一批，缓存管理中删除所选歌曲 / 打开播放页或切换播放样式。 |
+| X / Y | 播放暂停，发现的心动与新歌区换一批，缓存管理中删除所选歌曲，自建歌单中移出所选歌曲 / 打开播放页或切换播放样式。 |
 | L / R | 上一首 / 下一首。 |
 | ZL / ZR | 降低 / 提高音量。 |
 | L3 / R3 | 打开音质选择弹窗（下次切歌生效） / 喜欢或取消喜欢。 |
@@ -49,23 +46,35 @@
 | 触屏 | 点按控件和卡片，横滑标签或推荐行，纵滚列表，滑动详情曲目区翻页。播放页支持进度条拖动、歌词行跳转和顶栏「纯净模式」「息屏」。两种黑胶的唱片舞台与落屏封面的内容区可向左滑到下一首、向右滑到上一首。松手时横移至少 60 像素，或在 0.24 秒内横移至少 36 像素即可切歌。心动队列只有一首时也可左滑续播。 |
 | 息屏点亮 | 按 `A`、`B`、`+`、`−` 或在同一区域双击屏幕。息屏中 `L/R` 切歌，`X` 播放或暂停，`ZL/ZR` 调节音量。 |
 
-纯净模式下按任意键或轻点屏幕可恢复控制栏。黑胶区域和落屏封面的横向拖动仍可切歌，普通黑胶右侧歌词仍可滚动。音质弹窗打开时，上下选择，按 `A` 确认（下次切歌生效），`B` 取消。音效弹窗中左右或 `L/R` 切换 EQ 和混响，上下选项，按 `A` 应用，`X` 关闭全部音效，`B` 或点遮罩退出。多歌手弹窗中上下或触屏选择歌手进入歌手热门页，`B` 返回。队列或缓存管理打开时，上下选曲，按 `A` 播放，`B` 关闭。详情末页向右或向下可聚焦「加载更多」，我的分页网格末行向下可聚焦该入口。
+纯净模式下按任意键或轻点屏幕可恢复控制栏。黑胶区域和落屏封面的横向拖动仍可切歌，普通黑胶右侧歌词仍可滚动。音质弹窗打开时，上下选择，按 `A` 确认（下次切歌生效），`B` 取消。音效弹窗中左右或 `L/R` 切换 EQ 和混响，上下选项，按 `A` 应用，`X` 关闭全部音效，`B` 或点遮罩退出。多歌手弹窗中上下或触屏选择歌手进入歌手详情，`B` 返回。队列或缓存管理打开时，上下选曲，按 `A` 播放，`B` 关闭。详情末页向右或向下可聚焦「加载更多」，我的分页网格末行向下可聚焦该入口。
 
-## 构建
+## 构建和测试
 
-Windows PowerShell 干净构建命令如下。
+从仓库根目录用 PowerShell 在 Docker 中干净构建主 NRO、后台 sysmodule 和 Ultrahand 浮层。
 
 ```powershell
-docker run --rm -v C:/Users/P4rfa1t/Documents/NeteaseTV:/work -w /work devkitpro/devkita64:latest bash -lc 'export DEVKITPRO=/opt/devkitpro; export PATH=/opt/devkitpro/tools/bin:/opt/devkitpro/devkitA64/bin:$PATH; make clean && make -j8'
+docker run --rm -v "${PWD}:/work" -w /work devkitpro/devkita64:latest bash -lc 'export DEVKITPRO=/opt/devkitpro; export PATH="$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH"; make clean && make -j"$(nproc)" && make -C bg/sys-netease clean && make -C bg/sys-netease -j"$(nproc)" && make -C bg/overlay clean && make -C bg/overlay -j"$(nproc)"'
 ```
 
-增量构建只运行 `make -j8`。本地 devkitPro 需要 libnx 和这些 Switch portlibs。
+增量构建可省略三个 `clean`。在本地 devkitPro 构建需安装 libnx 和 Switch portlibs，浮层构建还使用 `minizip` 和支持 C++23 的 devkitA64。
+
+两套 C++17 主机单元测试共 **35 组**，前台 21 组、后台 14 组。Linux 需安装 g++ 和 `libssl-dev`。在仓库根目录运行以下命令。
 
 ```bash
-pacman -S switch-sdl2 switch-sdl2_image switch-freetype switch-harfbuzz switch-curl switch-mbedtls switch-ffmpeg
+set -e
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/frontend" "$scratch/background"
+flags=(-std=gnu++17 -O2 -Wall -Wextra -Werror -pthread)
+g++ "${flags[@]}" -I. -Isource -isystem third_party \
+  tests/playback_interaction_tests.cpp source/audio_cache.cpp -o "$scratch/frontend-tests"
+"$scratch/frontend-tests" "$scratch/frontend"
+g++ "${flags[@]}" -Ibg/common -Ibg/sys-netease/source -isystem third_party \
+  bg/tests/host_tests.cpp bg/sys-netease/source/bg_queue.cpp -lcrypto -o "$scratch/background-tests"
+"$scratch/background-tests" "$scratch/background"
 ```
 
-本轮 UCRT64 严格宿主测试通过，前台 17 组、后台 14 组。Switch 三目标干净构建、产物检查和真机复验待完成。 [验证记录](handoff.md) · [真机验收清单](TODO.md)
+GitHub Actions 的 Build 在 `main`、PR 和手动触发时运行两套测试并构建、打包三目标。Release 在推送 `v*` 标签或手动选择已有标签时干净构建同三目标。两项作业通过后发布 SD 卡压缩包、四个单文件和 `SHA256SUMS.txt`。 [构建验证](handoff.md) · [真机验收](TODO.md)
 
 ## 架构
 
@@ -76,40 +85,34 @@ pacman -S switch-sdl2 switch-sdl2_image switch-freetype switch-harfbuzz switch-c
 
 ## 后台播放
 
-1. 阶段 1 由 `sys-netease` 扫描本地 MP3 并经 `audout` 播放，Ultrahand 浮层通过 `ntv:bg` 查询状态和发送控制命令。
-2. 阶段 2 由主 NRO 将当前队列窗口写入交接清单，后台可从选中曲目接播缓存 MP3。
-3. 阶段 3 将交接扩展到最多 128 首的混合队列。校验通过的缓存 MP3 可离线播放，未缓存或缓存格式为 FLAC、M4A 等的歌曲由后台按 ID 获取在线 MP3。主程序同步 CA，并在会话变更后通过工作线程通知后台。交接保留心动模式及「我喜欢的音乐」歌单 ID，浮层提供四种播放模式、缓冲状态和在线音质切换。
+前台单独使用时只需 NRO。后台播放需要 Atmosphère 和 Ultrahand Overlay。安装后在浮层选择「启动后台服务」，回到游戏即可用浮层操控音乐。关停后可在同页重启，「开机自启」控制下次 Atmosphère 启动时是否加载。
 
-### SD 卡部署
+### 三种使用方式
+
+1. **本地 MP3。** 将自备 MP3 放到 `sdmc:/switch/netease-switch/bg/music/`，在浮层切到「本地 MP3」，可重扫目录并直接播放。
+2. **离线交接。** 先在主程序缓存歌曲，从「设置 → 播放」或播放队列发送当前队列，在浮层切到「交接队列」或选择「重载交接队列」。校验通过的缓存 MP3 可离线播放，选中的本地 MP3 尝试从交接断点续播。
+3. **在线混合交接。** 同一队列最多 128 首，可混播缓存 MP3 和在线曲目。未缓存、缓存损坏或缓存为 FLAC、M4A 等格式的条目按 ID 取得在线 MP3，以 mbedTLS 直连流式播放。心动队列到尾部会去重续补，满队时滑动移出已播前缀。
+
+浮层连接后可用 `X` 播放或暂停、`L/R` 切歌、`Y` 打开队列。菜单提供音量滑条、顺序／单曲循环／随机／心动模式、在线音质和「停止并释放音频」。在线音质 320K／128K 从下一首在线曲生效。主程序同步 CA，并在登录或登出后通知后台更新会话。浮层连接失败时可显示最近的启动阶段和十六进制 `Result`。
+
+### SD 卡安装路径
 
 | SD 卡路径 | 内容 |
 | --- | --- |
 | `sdmc:/switch/netease-switch.nro` | 主程序 |
-| `sdmc:/atmosphere/contents/420000000007E5A1/exefs.nsp` | `bg/sys-netease/exefs.nsp` |
-| `sdmc:/atmosphere/contents/420000000007E5A1/toolbox.json` | `bg/sys-netease/toolbox.json` |
-| `sdmc:/atmosphere/contents/420000000007E5A1/flags/boot2.flag` | 浮层的「开机自启」开关创建或删除此标记 |
-| `sdmc:/switch/.overlays/netease.ovl` | `bg/overlay/netease.ovl` |
-| `sdmc:/switch/netease-switch/bg/` | `music/` 放自备 MP3，主程序生成 `cacert.pem` 和 `handoff/queue.bin` 与交接音频，后台写入 `last_boot.txt` |
+| `sdmc:/atmosphere/contents/420000000007E5A1/exefs.nsp` | `sys-netease` 系统模块 |
+| `sdmc:/atmosphere/contents/420000000007E5A1/toolbox.json` | 系统模块描述 |
+| `sdmc:/switch/.overlays/netease.ovl` | Ultrahand 浮层 |
+| `sdmc:/atmosphere/contents/420000000007E5A1/flags/boot2.flag` | 由浮层的「开机自启」开关创建或删除 |
+| `sdmc:/switch/netease-switch/bg/` | `music/` 存放自备 MP3。主程序生成 `cacert.pem`、`handoff/queue.bin` 和交接音频，后台写入 `last_boot.txt`。 |
 
-在 `netease.ovl` 中选择「启动后台服务」或「关闭后台服务」。关闭完成后可在同一界面重新启动。「开机自启」控制下次 Atmosphère 启动时是否加载后台。连接后按 `X` 播放或暂停，`L` 上一首，`R` 下一首，`Y` 打开播放队列。在线音质 320K／128K 从下一首在线曲生效。交接选中的本地 MP3 会尝试恢复断点，缺失或校验失败的缓存曲可按歌曲 ID 在线播放。满 128 首的心动队列在尾部续补时会腾出已播曲目的位置。在主程序设置或播放队列发送交接，再在浮层切换到交接队列或重载。
-
-浮层区分未启动、SM 探测失败、连接失败和协议版本不符。连接未建立时，浮层会尝试显示 `last_boot.txt` 中的最后阶段和十六进制 `Result`。Atmosphère `HasService`（`65100`）统一在 HOS 12.0.0 起走 TIPC，旧固件走 CMIF。 [Atmosphère SM 扩展](https://github.com/Atmosphere-NX/Atmosphere/blob/master/docs/components/modules/sm.md)
-
-在配置好 devkitA64、libnx 和 mbedTLS portlib 的环境中构建三个目标。
-
-```sh
-make -j8
-make -C bg/sys-netease -j8
-make -C bg/overlay -j8
-```
-
-本轮 UCRT64 严格宿主测试通过 12 组。三目标 Docker 干净构建、产物尺寸与哈希和真机验收待复验。 [验收清单](TODO.md) · [构建和验证记录](handoff.md)
+浮层使用 `third_party/libultrahand/` 的 GPLv2+ 代码。SD 卡压缩包内附 `THIRD_PARTY_LICENSES/libultrahand-GPLv2.txt`。分发浮层时须遵守 GPLv2+，并按相应许可提供对应源码及构建文件。 [浮层源码](bg/overlay) · [第三方许可](third_party/libultrahand/README.md#license)
 
 ## 已知限制
 
 - Switch 端仅播放音频，点击视频卡片会显示提示。
 - 最近播放可读取账号记录，应用新增记录和断点保存在本地。清除本地记录后，本次会话隐藏已合并的服务端记录。
-- 手动文件导出、歌单编辑和跨端进度同步属于后续范围。掌机和底座体验以及各账号权限待真机验证。
+- 手动音频文件导出、歌单元数据编辑和跨端进度同步属于后续范围。后台在线播放、账号权限及掌机和底座的边界场景见真机验收清单。 [真机验收](TODO.md)
 
 ## 第三方组件
 
@@ -126,6 +129,6 @@ make -C bg/overlay -j8
 | [dr_libs](https://github.com/mackron/dr_libs) | MP3 与 FLAC，Public Domain / MIT-0 |
 | [QR Code generator](https://github.com/nayuki/QR-Code-generator) | 登录二维码，MIT |
 
-`third_party/libultrahand/` 的 GPLv2+ 代码仅由 `bg/overlay` 构建使用，主 NRO 与 sysmodule 通过共享协议和 CMIF IPC 与浮层通信。分发 `netease.ovl` 时须履行 GPLv2+ 义务。
+主 NRO 与 sysmodule 通过共享协议和 CMIF IPC 与浮层通信。浮层所用 libultrahand 及其子库的许可随各自源码提供。 [libultrahand 许可](third_party/libultrahand/README.md#license)
 
 项目自有代码使用 [MIT](LICENSE) 许可。分发二进制时须满足实际链接组件的许可要求。

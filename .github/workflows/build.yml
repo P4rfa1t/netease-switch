@@ -7,21 +7,140 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  host-tests:
     runs-on: ubuntu-latest
-    container:
-      image: devkitpro/devkita64:latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Build
+      - name: Ensure OpenSSL development headers
         run: |
-          export DEVKITPRO=/opt/devkitpro
-          export PATH=$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH
+          if ! dpkg-query -W -f='${Status}' libssl-dev 2>/dev/null | grep -qx 'install ok installed'; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libssl-dev
+          fi
+
+      - name: Run strict C++17 host tests
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/frontend" "$scratch/background"
+
+          flags=(-std=gnu++17 -O2 -Wall -Wextra -Werror -pthread)
+          g++ "${flags[@]}" -I. -Isource -isystem third_party \
+            tests/playback_interaction_tests.cpp source/audio_cache.cpp -o "$scratch/frontend-tests"
+          "$scratch/frontend-tests" "$scratch/frontend"
+
+          g++ "${flags[@]}" -Ibg/common -Ibg/sys-netease/source -isystem third_party \
+            bg/tests/host_tests.cpp bg/sys-netease/source/bg_queue.cpp -lcrypto -o "$scratch/background-tests"
+          "$scratch/background-tests" "$scratch/background"
+
+  build-switch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      image: devkitpro/devkita64:latest
+    env:
+      DEVKITPRO: /opt/devkitpro
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Switch targets
+        run: |
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITPRO/devkitA64/bin:$PATH"
           make -j"$(nproc)"
+          make -C bg/sys-netease -j"$(nproc)"
+          make -C bg/overlay -j"$(nproc)"
+
+      - name: Verify and package Switch artifacts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import shutil
+          import struct
+          import zipfile
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def check_npdm(path):
+              data = path.read_bytes()
+              require(len(data) >= 0x80 and data[:4] == b"META", f"{path}: invalid META header")
+              svc_group, svc_bit = divmod(0x52, 24)
+              # ACI0 requests capabilities and ACID sets the allowed limits.
+              for header_offset, magic_offset, magic in ((0x70, 0, b"ACI0"), (0x78, 0x200, b"ACID")):
+                  name = magic.decode()
+                  start, size = struct.unpack_from("<II", data, header_offset)
+                  header = start + magic_offset
+                  require(start >= 0x80 and magic_offset + 0x40 <= size and start + size <= len(data)
+                          and data[header:header + 4] == magic, f"{path}: invalid {name} section")
+                  kac_offset, kac_size = struct.unpack_from("<II", data, header + 0x30)
+                  require(kac_offset >= magic_offset + 0x40 and kac_size >= 4 and kac_size % 4 == 0
+                          and kac_offset + kac_size <= size, f"{path}: invalid {name} KAC bounds")
+                  kac = struct.unpack_from(f"<{kac_size // 4}I", data, start + kac_offset)
+                  flags = kac[0]
+                  require((flags & 0xF) == 0x7, f"{path}: {name} KAC[0] must contain kernel flags")
+                  # npdmtool stores the numerically higher priority in bits 4..9.
+                  min_prio = (flags >> 10) & 0x3F
+                  max_prio = (flags >> 4) & 0x3F
+                  require(min_prio <= data[0x0E] <= max_prio, f"{path}: invalid {name} priority range")
+                  require(any((cap & 0x1F) == 0x0F and (cap >> 29) == svc_group
+                              and cap & (1 << (5 + svc_bit)) for cap in kac),
+                          f"{path}: {name} lacks svcUnmapTransferMemory (0x52)")
+                  print(f"{name}: KAC[0] priorities {min_prio}–{max_prio}, SVC 0x52 allowed")
+
+          nro = Path("netease-switch.nro")
+          nsp = Path("bg/sys-netease/exefs.nsp")
+          toolbox = Path("bg/sys-netease/toolbox.json")
+          ovl = Path("bg/overlay/netease.ovl")
+          license_file = Path("third_party/libultrahand/LICENSE")
+          for path in (nro, nsp, toolbox, ovl, license_file):
+              require(path.is_file() and path.stat().st_size > 0, f"Missing or empty file: {path}")
+
+          with nro.open("rb") as stream:
+              stream.seek(0x10)
+              require(stream.read(4) == b"NRO0", f"{nro}: missing NRO0 header")
+          with nsp.open("rb") as stream:
+              require(stream.read(4) == b"PFS0", f"{nsp}: missing PFS0 header")
+          check_npdm(Path("bg/sys-netease/exefs.npdm"))
+          overlay = ovl.read_bytes()
+          require(b"MOD0" in overlay and b"LNY2" in overlay and overlay.endswith(b"ULTR"),
+                  f"{ovl}: invalid MOD0, LNY2 or ULTR marker")
+
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
+          module_dir = "atmosphere/contents/420000000007E5A1"
+          assets = {
+              nro: "switch/netease-switch.nro",
+              nsp: f"{module_dir}/exefs.nsp",
+              toolbox: f"{module_dir}/toolbox.json",
+              ovl: "switch/.overlays/netease.ovl",
+              license_file: "THIRD_PARTY_LICENSES/libultrahand-GPLv2.txt",
+          }
+          archive = dist / "netease-switch-sd.zip"
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as sd_zip:
+              for source, sd_path in assets.items():
+                  sd_zip.write(source, sd_path)
+
+          attachments = [Path(shutil.copyfile(source, dist / source.name)) for source in (nro, nsp, toolbox, ovl)]
+          with (dist / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as sums:
+              for path in sorted([archive, *attachments]):
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  sums.write(f"{digest}  {path.name}\n")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: netease-switch-nro
-          path: netease-switch.nro
+          name: netease-switch-dist
+          path: dist/
           if-no-files-found: error
