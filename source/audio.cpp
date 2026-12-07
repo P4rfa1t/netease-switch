@@ -14,6 +14,7 @@
 #include "ffmpeg_decoder.hpp"
 #include "dr_mp3.h"
 #include "http.hpp"
+#include "playback_interaction.hpp"
 #include "util.hpp"
 
 namespace ntv {
@@ -25,6 +26,37 @@ struct Mp3Decoder {
     drmp3 decoder{};
     bool opened = false;
     ~Mp3Decoder() { if (opened) drmp3_uninit(&decoder); }
+};
+
+struct CacheWrite {
+    AudioCache &cache;
+    const std::vector<unsigned char> &bytes;
+    const std::atomic<bool> &cancel;
+    uint64_t id;
+    uint64_t generation;
+    bool overwrite;
+    Thread thread{};
+    bool running = false;
+
+    void start() {
+        const auto entry = [](void *context) {
+            auto &job = *static_cast<CacheWrite *>(context);
+            try {
+                job.cache.commit(job.id, job.bytes, job.generation, job.cancel, job.overwrite);
+            } catch (const std::bad_alloc &) {
+                logf("[audio] cache write ran out of memory");
+            }
+        };
+        if (R_FAILED(threadCreate(&thread, entry, this, nullptr, 64 * 1024, 0x30, -2))) return;
+        running = R_SUCCEEDED(threadStart(&thread));
+        if (!running) threadClose(&thread);
+    }
+
+    ~CacheWrite() {
+        if (!running) return;
+        threadWaitForExit(&thread);
+        threadClose(&thread);
+    }
 };
 
 struct AudioDevice {
@@ -52,7 +84,7 @@ void Player::shutdown() {
 }
 
 void Player::play(uint64_t id, const std::string &url, const std::string &title, const std::string &artist,
-                  double initial_position, bool start_paused, bool prefer_cache) {
+                  double initial_position, bool start_paused, bool prefer_cache, bool overwrite_cache) {
     stop();
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -61,6 +93,7 @@ void Player::play(uint64_t id, const std::string &url, const std::string &title,
         pending_url_ = url;
         pending_id_ = id;
         prefer_cache_ = prefer_cache;
+        overwrite_cache_ = overwrite_cache;
         initial_position_ = initial_position;
         pause_requested_ = start_paused;
     }
@@ -92,7 +125,7 @@ void Player::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
     ring_.clear();
     read_pos_ = write_pos_ = count_ = 0;
-    played_frames_ = seek_offset_frames_ = total_frames_ = 0;
+    audible_frames_ = played_frames_ = seek_offset_frames_ = total_frames_ = 0;
     seek_request_ = -1;
     pause_requested_ = false;
     error_.clear();
@@ -100,6 +133,7 @@ void Player::stop() {
     artist_.clear();
     pending_url_.clear();
     cached_ = false;
+    clearAudioLevels();
     stop_ = false;
     state_ = State::Idle;
 }
@@ -108,6 +142,12 @@ void Player::togglePause() {
     std::lock_guard<std::mutex> lock(mutex_);
     const State state = state_.load();
     if (state == State::Playing || state == State::Paused) pause_requested_ = !pause_requested_;
+}
+
+void Player::pause() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto state = state_.load();
+    if (state == State::Loading || state == State::Playing || state == State::Paused) pause_requested_ = true;
 }
 
 void Player::seek(double seconds) {
@@ -135,6 +175,11 @@ double Player::position() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sample_rate_ <= 0) return 0.0;
     return (double)(seek_offset_frames_ + played_frames_) / sample_rate_;
+}
+
+double Player::playedSeconds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sample_rate_ > 0.0 ? audible_frames_ / sample_rate_ : 0.0;
 }
 
 double Player::duration() const {
@@ -171,7 +216,12 @@ void Player::fail(const std::string &message) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_) return;
     error_ = message;
+    clearAudioLevels();
     state_ = State::Error;
+}
+
+void Player::clearAudioLevels() {
+    meter_.store(0, std::memory_order_relaxed);
 }
 
 void Player::sdlCallback(void *userdata, uint8_t *stream, int len) {
@@ -186,7 +236,7 @@ void Player::audioCallback(uint8_t *stream, int len) {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (ring_.empty()) {
+        if (pause_requested_ || ring_.empty()) {
             memset(stream, 0, len);
             return;
         }
@@ -200,6 +250,7 @@ void Player::audioCallback(uint8_t *stream, int len) {
         read_pos_ = (read_pos_ + n * 2) % mask;
         count_ -= n * 2;
         played_frames_ += n;
+        audible_frames_ += n;
         written = n;
     }
 
@@ -230,6 +281,7 @@ void Player::threadMain() {
     bool paused;
     uint64_t id;
     bool prefer_cache;
+    bool overwrite_cache;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         url = pending_url_;
@@ -237,6 +289,7 @@ void Player::threadMain() {
         paused = pause_requested_;
         id = pending_id_;
         prefer_cache = prefer_cache_;
+        overwrite_cache = overwrite_cache_;
     }
 
     HttpClient http;
@@ -259,6 +312,13 @@ void Player::threadMain() {
     }
     if (stop_) return;
     cached_ = cached;
+    // Both decoder and cache writer read the same immutable media buffer.
+    CacheWrite cache_write{cache_, file, stop_, id, cache_generation, overwrite_cache};
+    const auto failDecode = [&](const char *message) {
+        if (stop_) return;
+        if (cached) cache_.remove(id, cache_generation);
+        fail(message);
+    };
 
     // Sniff the container instead of trusting the requested format. Note that
     // most streams start with an ID3v2 tag, so the real marker sits after it.
@@ -299,14 +359,14 @@ void Player::threadMain() {
     uint64_t total;
 
     if (looks_html || looks_json) {
-        fail("取到的不是音频（链接已失效或需要重新登录）");
+        failDecode("取到的不是音频（链接已失效或需要重新登录）");
         return;
     }
 
     if (is_flac) {
         flac.reset(drflac_open_memory(file.data(), file.size(), nullptr));
         if (!flac) {
-            fail("FLAC 解码失败");
+            failDecode("FLAC 解码失败");
             return;
         }
         channels = flac->channels;
@@ -314,7 +374,7 @@ void Player::threadMain() {
         total = flac->totalPCMFrameCount;
     } else if (using_ffmpeg) {
         if (!ffmpeg.open(file)) {
-            fail("M4A/AAC 解码失败");
+            failDecode("M4A/AAC 解码失败");
             return;
         }
         channels = ffmpeg.channels();
@@ -323,7 +383,7 @@ void Player::threadMain() {
     } else {
         mp3.opened = drmp3_init_memory(&mp3.decoder, file.data(), file.size(), nullptr);
         if (!mp3.opened) {
-            fail("MP3 解码失败（格式可能不受支持）");
+            failDecode("MP3 解码失败（格式可能不受支持）");
             return;
         }
         channels = mp3.decoder.channels;
@@ -332,7 +392,7 @@ void Player::threadMain() {
     }
     if (stop_) return;
     if (channels <= 0 || channels > 8 || rate == 0 || rate > 768000) {
-        fail("音频采样率或声道数不受支持");
+        failDecode("音频采样率或声道数不受支持");
         return;
     }
 
@@ -352,6 +412,7 @@ void Player::threadMain() {
     }
     std::vector<int16_t> chunk(kChunkFrames * std::max(2, channels));
     AudioDsp dsp;
+    playback::PcmMeter meter;
     int active_effects = -1;
     auto seekDecoder = [&](uint64_t target) {
         if (using_ffmpeg) return ffmpeg.seek(target);
@@ -384,15 +445,16 @@ void Player::threadMain() {
         int64_t request;
         bool pause;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             request = seek_request_;
             seek_request_ = -1;
             pause = pause_requested_;
             if (at_end && count_ == 0 && request < 0 && (!pause || decoder_error < 0)) {
+                clearAudioLevels();
                 if (decoder_error < 0) {
+                    lock.unlock();
                     logf("[audio] decode failed: %d", decoder_error);
-                    error_ = "音频解码中断";
-                    state_ = State::Error;
+                    failDecode("音频解码中断");
                 } else {
                     state_ = State::Finished;
                 }
@@ -400,15 +462,18 @@ void Player::threadMain() {
             }
         }
 
-        if (pause != paused) {
+        if (produced_audio && pause != paused) {
             SDL_PauseAudioDevice(device.id, pause ? 1 : 0);
             paused = pause;
+            if (paused) clearAudioLevels();
             state_ = paused ? State::Paused : State::Playing;
         }
         if (request >= 0) {
             const uint64_t target = static_cast<uint64_t>(request);
             if (seekDecoder(target)) {
                 dsp.reset();
+                meter = {};
+                clearAudioLevels();
                 std::lock_guard<std::mutex> lock(mutex_);
                 read_pos_ = write_pos_ = count_ = 0;
                 seek_offset_frames_ = target;
@@ -436,7 +501,7 @@ void Player::threadMain() {
                     seek_offset_frames_ = 0;
                     continue;
                 }
-                fail(got < 0 ? "音频解码失败" : "解码后没有得到音频数据");
+                failDecode(got < 0 ? "音频解码失败" : "解码后没有得到音频数据");
                 return;
             }
             at_end = true;
@@ -460,14 +525,22 @@ void Player::threadMain() {
                 active_effects = effects;
             }
             if (effects) dsp.process(chunk.data(), static_cast<size_t>(got));
+            if (!pause) {
+                const auto frames = static_cast<size_t>(got);
+                meter_.store(meter.measure(chunk.data(), frames, rate), std::memory_order_relaxed);
+            }
             appendStereo(chunk.data(), static_cast<size_t>(got));
             if (!produced_audio) {
-                if (!cached && initial_position <= 0)
-                    cache_.commit(id, file, cache_generation, stop_);
                 if (stop_) return;
                 produced_audio = true;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    paused = pause_requested_;
+                    state_ = paused ? State::Paused : State::Playing;
+                }
                 if (!paused) SDL_PauseAudioDevice(device.id, 0);
-                state_ = paused ? State::Paused : State::Playing;
+                else clearAudioLevels();
+                if (!cached && initial_position <= 0 && !stop_) cache_write.start();
             }
         }
     }

@@ -7,6 +7,8 @@
 
 #include <switch.h>
 
+#include <src/core/lv_refr_private.h>
+
 #include "util.hpp"
 
 namespace ntv {
@@ -17,9 +19,8 @@ uint32_t ticks() {
 } // namespace
 
 struct LvPort::Buffers {
-    static constexpr size_t Size = Width * 160 * 4;
-    alignas(64) std::array<uint8_t, Size> first;
-    alignas(64) std::array<uint8_t, Size> second;
+    static constexpr size_t Size = Width * Height * 4;
+    alignas(64) std::array<uint8_t, Size> pixels;
 };
 
 LvPort::LvPort() = default;
@@ -47,7 +48,7 @@ bool LvPort::init(SDL_Renderer *renderer) {
     if (display_) {
         lv_display_set_user_data(display_, this);
         lv_display_set_color_format(display_, LV_COLOR_FORMAT_ARGB8888);
-        lv_display_set_buffers(display_, buffers_->first.data(), buffers_->second.data(),
+        lv_display_set_buffers(display_, buffers_->pixels.data(), nullptr,
                                Buffers::Size, LV_DISPLAY_RENDER_MODE_PARTIAL);
         lv_display_set_flush_cb(display_, &LvPort::flush);
         pointer_ = lv_indev_create();
@@ -78,16 +79,42 @@ void LvPort::shutdown() {
     renderer_ = nullptr;
     buffers_.reset();
     touch_active_ = wait_all_up_ = frame_failed_ = repaint_ = false;
+    pointer_blocked_ = false;
+    touch_state_ = {};
     touch_id_ = 0;
     touch_point_ = {};
 }
 
 void LvPort::cancelPointer() {
-    if (pointer_ && touch_active_) {
-        lv_indev_wait_release(pointer_);
-        wait_all_up_ = true;
-        touch_active_ = false;
+    if (pointer_ && touch_active_) lv_indev_wait_release(pointer_);
+    wait_all_up_ = touch_state_.count > 0;
+    touch_active_ = false;
+}
+
+void LvPort::blockPointer(bool blocked) {
+    if (blocked && !pointer_blocked_) cancelPointer();
+    pointer_blocked_ = blocked;
+}
+
+playback::Touch LvPort::sampleTouch() {
+    if (!hidGetTouchScreenStates(&touch_state_, 1)) touch_state_ = {};
+    const int count = std::clamp(touch_state_.count, 0, static_cast<int>(std::size(touch_state_.touches)));
+    if (!count) wait_all_up_ = false;
+    const auto &first = touch_state_.touches[0];
+    return {count, std::clamp<int>(first.x, 0, Width - 1),
+            std::clamp<int>(first.y, 0, Height - 1), first.finger_id};
+}
+
+bool LvPort::renderOverlay() {
+    if (!display_) return false;
+    if (repaint_) {
+        repaint_ = false;
+        lv_obj_invalidate(lv_display_get_layer_top(display_));
     }
+    // lv_refr_now also advances every LVGL animation. Only run the display refresh here.
+    if (auto *timer = lv_display_get_refr_timer(display_)) lv_display_refr_timer(timer);
+    else return false;
+    return !repaint_;
 }
 
 uint32_t LvPort::tickAndRender() {
@@ -123,11 +150,10 @@ void LvPort::flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels
 
 void LvPort::readPointer(lv_indev_t *indev, lv_indev_data_t *data) {
     auto &port = *static_cast<LvPort *>(lv_indev_get_user_data(indev));
-    HidTouchScreenState state{};
-    hidGetTouchScreenStates(&state, 1);
+    const auto &state = port.touch_state_;
     const int count = std::clamp(state.count, 0, static_cast<int>(std::size(state.touches)));
     const HidTouchState *sample = nullptr;
-    if (port.wait_all_up_) {
+    if (port.pointer_blocked_ || port.wait_all_up_) {
         if (!count) port.wait_all_up_ = false;
     } else if (port.touch_active_) {
         for (int i = 0; i < count; ++i) {

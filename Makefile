@@ -13,7 +13,7 @@ TARGET		:=	netease-switch
 BUILD		:=	build
 SOURCES		:=	source third_party
 DATA		:=	data
-INCLUDES	:=	include third_party
+INCLUDES	:=	include third_party bg/common
 ROMFS		:=	romfs
 
 APP_TITLE	:=	Netease Music

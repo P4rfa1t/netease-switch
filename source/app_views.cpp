@@ -11,9 +11,12 @@
 namespace ntv {
 namespace {
 
-constexpr std::array<const char *, 5> quality_short{"128K", "192K", "320K", "无损", "Hi-Res"};
-constexpr std::array<const char *, 5> quality_full{"标准 128K", "较高 192K", "极高 320K", "无损 FLAC", "Hi-Res"};
-constexpr std::array<const char *, 3> style_names{"黑胶模式", "沉浸黑胶", "纯歌词模式"};
+constexpr std::array<const char *, tv::audio_quality_count> quality_short{
+    "标准", "较高", "极高", "无损", "高解析", "臻音", "环绕声", "母带"
+};
+constexpr std::array<const char *, UserSettings::player_style_count> style_names{
+    "黑胶模式", "沉浸黑胶", "纯歌词模式", "落屏封面"
+};
 constexpr unsigned kMiniLyrics = 21;
 
 std::string timeLabel(double seconds) {
@@ -46,7 +49,7 @@ const char *App::modeLabel() const {
 
 const char *App::styleLabel() const { return style_names[settings_.player_style]; }
 const char *App::qualityShortLabel(int index) const { return quality_short[index]; }
-const char *App::qualityFullLabel(int index) const { return quality_full[index]; }
+const char *App::qualityFullLabel(int index) const { return tv::audio_qualities[index].label; }
 
 const char *App::playbackLabel(Player::State state) const {
     switch (state) {
@@ -67,7 +70,7 @@ void App::buildPlaylistView() {
     tv::gradient(view_.background, 0x2d2531, tv::bg);
     buildBack(root, tracks_kind_label_.c_str());
     makeArtwork(root, P::cover, tracks_cover_, 360, 19);
-    if (tracks_kind_label_ == "每日推荐") {
+    if (detail_kind_ == ApiTaskKind::OpenDaily) {
         const auto now = std::time(nullptr);
         if (const auto *date = std::localtime(&now)) {
             const auto art = P::cover;
@@ -77,11 +80,85 @@ void App::buildPlaylistView() {
             makeLabel(badge, {0, 4, 72, 26}, day, 19, tv::white, true);
         }
     }
-    makeLabel(root, {208, 113, 775, 53}, tracks_title_, 36);
-    makeLabel(root, {208, 176, 290, 33}, std::to_string(tracks_.size()) + " 首", 22, tv::secondary);
-    view_.play_all = makeButton(root, P::play_all, {ViewCommand::PlayAll}, "播放全部", "play", true).box;
-    if (tracks_.empty()) makeLabel(root, {350, 363, 580, 40}, "暂无歌曲", 25, tv::secondary, true);
+    const bool artist = detail_kind_ == ApiTaskKind::OpenArtist;
+    const bool albums_tab = artist && artist_detail_.albums_tab;
+    if (artist) {
+        makeLabel(root, P::artist_title, tracks_title_, 34);
+        std::string counts;
+        if (artist_detail_.song_count >= 0) counts = std::to_string(artist_detail_.song_count) + " 首歌曲";
+        if (artist_detail_.album_count >= 0) {
+            if (!counts.empty()) counts += " · ";
+            counts += std::to_string(artist_detail_.album_count) + " 张专辑";
+        }
+        makeLabel(root, P::artist_counts, counts, 18, tv::secondary);
+        makeLabel(root, P::artist_brief, artist_detail_.brief, 18, tv::secondary);
+        view_.artist_detail_tabs[0] = makeButton(root, P::artist_tabs[0], {ViewCommand::ArtistDetailTab, 0},
+                                               "热门歌曲", nullptr, !albums_tab).box;
+        view_.artist_detail_tabs[1] = makeButton(root, P::artist_tabs[1], {ViewCommand::ArtistDetailTab, 1},
+                                               "专辑", nullptr, albums_tab).box;
+    } else {
+        makeLabel(root, P::title, tracks_title_, 36);
+        makeLabel(root, P::track_count, std::to_string(tracks_.size()) + " 首", 22, tv::secondary);
+        if (detail_kind_ == ApiTaskKind::OpenPlaylist)
+            view_.playlist_subscribe = makeButton(root, P::subscribe, {ViewCommand::PlaylistSubscribe}, "收藏歌单");
+    }
+    if (albums_tab) {
+        auto *list = tv::panel(root, P::artist_album_list, 0, tv::bg);
+        view_.artist_album_list = list;
+        lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_ACTIVE);
+        lv_obj_set_style_pad_all(list, layout::scroll_padding, 0);
+        for (int i = 0; i < static_cast<int>(artist_detail_.albums.size()); ++i) {
+            const auto &album = artist_detail_.albums[i];
+            const auto rect = P::album(i);
+            auto *row = tv::panel(list, rect, 14, tv::card);
+            tv::focusStyle(row);
+            lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+            bindClick(row, {ViewCommand::ArtistAlbumOpen, i});
+            makeArtwork(row, {12, 8, 60, 60}, album.cover_url, 160, 9);
+            makeLabel(row, {86, 10, rect.w - 102, 32}, album.name, 22);
+            if (album.track_count > 0)
+                makeLabel(row, {86, 43, rect.w - 102, 24}, std::to_string(album.track_count) + " 首", 16, tv::secondary);
+            view_.artist_album_rows.push_back(row);
+        }
+        lv_obj_update_layout(list);
+        if (artist_detail_.album_scroll > 0) lv_obj_scroll_to_y(list, artist_detail_.album_scroll, LV_ANIM_OFF);
+        if (artist_albums_request_ || !artist_detail_.album_error.empty() || view_.artist_album_rows.empty()) {
+            const auto status = artist_albums_request_ ? "正在加载专辑…" : !artist_detail_.album_error.empty() ?
+                artist_detail_.album_error : artist_detail_.albums_loaded ? "暂无专辑" : "可加载专辑";
+            makeLabel(root, P::artist_album_status, status, 19, tv::secondary);
+        }
+        if (artist_detail_.album_page.more) {
+            view_.artist_albums_more = makeButton(root, P::artist_album_more, {ViewCommand::ArtistAlbumsMore},
+                artist_albums_request_ ? "正在加载…" : !artist_detail_.album_error.empty() ? "重试" : "加载更多");
+            tv::enabled(view_.artist_albums_more.box, !artist_albums_request_);
+        }
+    } else {
+        view_.play_all = makeButton(root, artist ? P::artist_play_all : P::play_all,
+                                    {ViewCommand::PlayAll}, "播放全部", "play", true).box;
+        if (tracks_.empty()) {
+            const auto status = track_pagination_.failed ? "曲目加载失败，请重试" :
+                track_pagination_.page.more ? "加载更多以继续查看曲目" : "暂无歌曲";
+            makeLabel(root, {350, 363, 580, 40}, status, 25, tv::secondary, true);
+        }
+    }
 
+    if (!albums_tab) buildTrackGrid(root);
+
+    const auto band = P::now_bar;
+    auto *bar = tv::panel(root, band, 0, 0x211d28);
+    const auto info = tv::relative(layout::compact.identity, band);
+    auto *identity = tv::panel(bar, info, 18, 0x39303e);
+    bindClick(identity, {ViewCommand::OpenPlayer});
+    view_.cover = makeArtwork(identity, {5, 5, 56, 56}, {}, 360, 13);
+    view_.title = makeLabel(identity, {74, 6, info.w - 89, 33}, {}, 22);
+    view_.subtitle = makeLabel(identity, {74, 37, info.w - 89, 25}, {}, 17, tv::secondary);
+    buildPlaybackControls(bar, layout::compact, band);
+}
+
+void App::buildTrackGrid(lv_obj_t *root) {
+    using P = layout::PlaylistDetail;
     const SDL_Rect first = P::track(0);
     auto *grid = tv::panel(root, {first.x, first.y, 1184, 318}, 0, tv::bg, LV_OPA_TRANSP);
     static const int32_t cols[]{582, 582, LV_GRID_TEMPLATE_LAST};
@@ -110,22 +187,21 @@ void App::buildPlaylistView() {
         lv_obj_set_style_image_recolor_opa(track.playing.image, LV_OPA_COVER, 0);
         setIcon(track.playing, "playing");
         track.title = makeLabel(track.box, {113, 7, 366, 32}, {}, 22);
-        track.artist = makeLabel(track.box, {113, 38, 366, 26}, {}, 16, tv::secondary);
+        track.artist = makeLabel(track.box, {113, 38, 315, 26}, {}, 16, tv::secondary);
+        track.vip = makeLabel(track.box, {430, 40, 42, 22}, "VIP", 14, tv::red_soft, true);
+        tv::fill(track.vip, 0x4e2836);
+        lv_obj_set_style_radius(track.vip, 7, 0);
         track.duration = makeLabel(track.box, {489, 24, 74, 26}, {}, 17, tv::secondary, true);
     }
     view_.previous = makeButton(root, P::previous, {ViewCommand::TurnPage, -1}, "上一页").box;
     view_.next = makeButton(root, P::next, {ViewCommand::TurnPage, 1}, "下一页").box;
+    if (track_pagination_.page.more) {
+        const bool loading = track_pagination_.page.request != 0;
+        view_.load_more_btn = makeButton(root, P::load_more, {ViewCommand::TrackLoadMore},
+            loading ? "正在加载…" : track_pagination_.failed ? "重试" : "加载更多").box;
+        tv::enabled(view_.load_more_btn, !loading);
+    }
     view_.page_label = makeLabel(root, {P::page_label.x, P::page_label.y + 6, P::page_label.w, 30}, {}, 20, tv::white, true);
-
-    const auto band = P::now_bar;
-    auto *bar = tv::panel(root, band, 0, 0x211d28);
-    const auto info = tv::relative(layout::compact.identity, band);
-    auto *identity = tv::panel(bar, info, 18, 0x39303e);
-    bindClick(identity, {ViewCommand::OpenPlayer});
-    view_.cover = makeArtwork(identity, {5, 5, 56, 56}, {}, 360, 13);
-    view_.title = makeLabel(identity, {74, 6, info.w - 89, 33}, {}, 22);
-    view_.subtitle = makeLabel(identity, {74, 37, info.w - 89, 25}, {}, 17, tv::secondary);
-    buildPlaybackControls(bar, layout::compact, band);
 }
 
 void App::playlistGesture(lv_event_t *event) {
@@ -140,10 +216,18 @@ void App::playlistGesture(lv_event_t *event) {
 
 void App::syncPlaylistView() {
     using P = layout::PlaylistDetail;
-    setAtmosphere(view_.background, tracks_cover_, 360);
+    setAtmosphere(view_.background, tracks_cover_);
     const int count = static_cast<int>(tracks_.size());
+    const auto navigation = detailNavigation();
+    auto &selected = detailSelection();
+    detail_focus_ = navigation.normalize(detail_focus_, selected);
     const int page = track_sel_ / P::per_page;
-    if (page != view_.track_page || playing_id_ != view_.track_playing_id) {
+    const bool albums_tab = navigation.albums;
+    const bool subscribe = navigation.subscribe;
+    tv::shown(view_.playlist_subscribe.box, subscribe);
+    tv::enabled(view_.playlist_subscribe.box, subscribe && !pending_subscriptions_.count(detail_id_));
+    setLabel(view_.playlist_subscribe.label, detail_playlist_.subscribed ? "已收藏" : "收藏歌单");
+    if (!albums_tab && (page != view_.track_page || playing_id_ != view_.track_playing_id)) {
         view_.track_page = page;
         view_.track_playing_id = playing_id_;
         for (int i = 0; i < P::per_page; ++i) {
@@ -160,45 +244,74 @@ void App::syncPlaylistView() {
             tv::shown(track.playing.image, current);
             setLabel(track.title, song.name);
             setLabel(track.artist, song.artist);
+            tv::shown(track.vip, tv::vipSong(song.fee));
+            lv_obj_set_style_opa(track.cover, song.playable ? LV_OPA_COVER : LV_OPA_50, 0);
+            lv_obj_set_style_text_color(track.artist, lv_color_hex(song.playable ? tv::secondary : tv::muted), 0);
+            lv_obj_set_style_text_color(track.duration, lv_color_hex(song.playable ? tv::secondary : tv::muted), 0);
             setLabel(track.duration, song.duration_ms > 0 ? formatDuration(song.duration_ms) : "");
             tv::fill(track.box, current ? 0x432733 : 0x2b2631, LV_OPA_90);
-            lv_obj_set_style_text_color(track.title, lv_color_hex(current ? 0xffacbc : tv::white), 0);
+            lv_obj_set_style_text_color(track.title, lv_color_hex(!song.playable ? tv::muted : current ? 0xffacbc : tv::white), 0);
         }
         const int pages = P::pages(count);
         setLabel(view_.page_label, pages ? std::to_string(page + 1) + " / " + std::to_string(pages) : "");
         tv::enabled(view_.play_all, count > 0);
         tv::enabled(view_.previous, page > 0);
         tv::enabled(view_.next, page + 1 < pages);
+        tv::shown(view_.load_more_btn, page + 1 >= pages);
     }
-    focusView(compact_controls_focused_ ? view_.controls[static_cast<int>(layout::compact_control_order[compact_control_index_])].box : count > 0 ?
-              (play_all_focused_ ? view_.play_all : view_.tracks[track_sel_ % P::per_page].box) : view_.back);
+    using F = DetailFocus;
+    lv_obj_t *focus = nullptr;
+    switch (detail_focus_) {
+    case F::Back: focus = view_.back; break;
+    case F::HotSongs: focus = view_.artist_detail_tabs[0]; break;
+    case F::Albums: focus = view_.artist_detail_tabs[1]; break;
+    case F::Subscribe: focus = view_.playlist_subscribe.box; break;
+    case F::PlayAll: focus = view_.play_all; break;
+    case F::Item:
+        focus = albums_tab ? view_.artist_album_rows[selected] : view_.tracks[selected % P::per_page].box;
+        break;
+    case F::Previous: focus = view_.previous; break;
+    case F::Next: focus = view_.next; break;
+    case F::More: focus = albums_tab ? view_.artist_albums_more.box : view_.load_more_btn; break;
+    case F::Controls: focus = view_.controls[static_cast<int>(layout::compact_control_order[compact_control_index_])].box; break;
+    }
+    focusView(focus, albums_tab && detail_focus_ == F::Item, LV_ANIM_ON);
     const bool has_song = playing_id_ != 0;
     setArtwork(view_.cover, cover_url_);
     setLabel(view_.title, has_song ? player_.title() : "未在播放");
     const auto artist = player_.artist();
     std::string sub = has_song ? playbackLabel(player_.state()) : "";
     if (!artist.empty() && has_song) sub += " · " + artist;
-    setLabel(view_.subtitle, sub);
+    const bool effect_focused = detail_focus_ == F::Controls &&
+        layout::compact_control_order[compact_control_index_] == layout::Control::Effect;
+    setLabel(view_.subtitle, effect_focused ? effectsHint() : sub);
     syncPlaybackControls(false);
 }
 
 void App::buildPlaybackControls(lv_obj_t *parent, const layout::Playback &geometry, SDL_Rect origin) {
-    constexpr const char *icons[]{"like", nullptr, "mode_seq", "prev", "play", "next", "style", "queue"};
+    constexpr const char *icons[]{"like", nullptr, "mode_seq", "prev", "play", "next", "style", "effect", "queue"};
+    static_assert(std::size(icons) == layout::control_order.size());
     for (int i = 0; i < static_cast<int>(layout::control_order.size()); ++i) {
         const auto control = layout::control_order[i];
-        view_.controls[i] = makeButton(parent, tv::relative(geometry.button(control), origin),
-                                       {ViewCommand::Control, i}, {}, icons[i], control == layout::Control::Play);
+        const int slot = static_cast<int>(control);
+        view_.controls[slot] = makeButton(parent, tv::relative(geometry.button(control), origin),
+                                         {ViewCommand::Control, i}, {}, icons[slot], control == layout::Control::Play);
     }
     const auto area = tv::relative(geometry.progress, origin);
     view_.slider = lv_slider_create(parent);
     tv::sliderStyle(view_.slider);
     tv::focusStyle(view_.slider);
     lv_obj_remove_flag(view_.slider, LV_OBJ_FLAG_CLICK_FOCUSABLE);
-    tv::place(view_.slider, {area.x + 10, area.y + (area.h - 6) / 2, area.w - 20, 6});
+    const int inset = layout::progress_inset;
+    const int slider_y = area.y + (area.h - layout::progress_height) / 2;
+    tv::place(view_.slider, {area.x + inset, slider_y, area.w - 2 * inset, layout::progress_height});
     lv_obj_set_ext_click_area(view_.slider, &geometry == &layout::player_dock ? 15 : 9);
     lv_slider_set_range(view_.slider, 0, 10000);
     lv_obj_add_event_cb(view_.slider, &App::sliderEvent, LV_EVENT_ALL, this);
     if (&geometry == &layout::player_dock) {
+        view_.chorus_marker = tv::panel(parent, {area.x + inset, slider_y + 10, 1, layout::chorus_height},
+                                        LV_RADIUS_CIRCLE, 0xf9c5a0);
+        tv::shown(view_.chorus_marker, false);
         view_.elapsed = makeLabel(parent, {area.x + 10, area.y + area.h, 120, 27}, {}, 16, tv::secondary);
         view_.duration = makeLabel(parent, {area.x + area.w - 130, area.y + area.h, 120, 27}, {}, 16, tv::secondary);
         lv_obj_set_style_text_align(view_.duration, LV_TEXT_ALIGN_RIGHT, 0);
@@ -210,10 +323,15 @@ void App::sliderEvent(lv_event_t *event) {
     auto &app = *static_cast<App *>(lv_event_get_user_data(event));
     const auto code = lv_event_get_code(event);
     if (code == LV_EVENT_PRESSED) {
-        app.view_.slider_drag = true;
+        app.view_.slider_drag = !app.serial_play_pending_ && !app.screen_off_ && !app.pure_mode_ &&
+                                !app.input_barrier_.active() && !app.playerModalOpen();
+        app.view_.slider_serial = app.play_serial_;
     } else if (code == LV_EVENT_RELEASED && app.view_.slider_drag) {
         app.view_.slider_drag = false;
-        app.view_action_ = ViewAction{ViewCommand::Seek, lv_slider_get_value(lv_event_get_current_target_obj(event))};
+        if (playback::canCommitSeek(app.view_.slider_serial, app.play_serial_, app.serial_play_pending_)) {
+            app.view_action_ = ViewAction{ViewCommand::Seek,
+                lv_slider_get_value(lv_event_get_current_target_obj(event)), 0, app.view_.slider_serial};
+        }
     } else if (code == LV_EVENT_PRESS_LOST) {
         app.view_.slider_drag = false;
     }
@@ -228,15 +346,21 @@ void App::syncPlaybackControls(bool large) {
     const bool liked = active && liked_ids_.count(playing_id_) != 0;
     auto &like = view_.controls[static_cast<int>(Control::Like)];
     auto &quality = view_.controls[static_cast<int>(Control::Quality)];
+    auto &effect = view_.controls[static_cast<int>(Control::Effect)];
     auto &play = view_.controls[static_cast<int>(Control::Play)];
     auto &mode = view_.controls[static_cast<int>(Control::Mode)];
     setIcon(like, liked ? "like_filled" : "like");
     const int tier = active_quality_ >= 0 ? active_quality_ : settings_.quality_index;
-    setLabel(quality.label, player_.cached() ? "缓存" : qualityShortLabel(tier));
+    setLabel(quality.label, player_.cached() ? "缓存" :
+        active && active_quality_ < 0 && !loading ? "音质" : qualityShortLabel(tier));
+    const auto effect_color = lv_color_hex(settings_.eq_preset || settings_.reverb_preset ? 0x623648 : tv::card);
+    if (!lv_color_eq(lv_obj_get_style_bg_color(effect.box, LV_PART_MAIN), effect_color) &&
+        !lv_obj_has_state(effect.box, LV_STATE_PRESSED)) lv_obj_set_style_bg_color(effect.box, effect_color, 0);
     setIcon(play, playing ? "pause" : "play");
     setIcon(mode, modeIcon(static_cast<PlayMode>(settings_.play_mode)));
     const char *hints[]{liked ? "取消喜欢" : "喜欢", "切换音质", modeLabel(), "上一首",
-                        playing ? "暂停" : loading ? "载入中" : "播放", "下一首", styleLabel(), "播放队列"};
+                        playing ? "暂停" : loading ? "载入中" : "播放", "下一首", styleLabel(), "音效", "播放队列"};
+    static_assert(std::size(hints) == layout::control_order.size());
     tv::enabled(like.box, active);
     tv::enabled(quality.box, !loading);
     tv::enabled(play.box, !loading && (active || resume_state_));
@@ -244,8 +368,9 @@ void App::syncPlaybackControls(bool large) {
         tv::enabled(view_.controls[static_cast<int>(control)].box, active);
     }
     const double duration = player_.duration();
-    const bool seekable = duration > 0.0 && (playing || state == Player::State::Paused);
+    const bool seekable = !loading && duration > 0.0 && (playing || state == Player::State::Paused);
     tv::enabled(view_.slider, seekable);
+    if (view_.slider_drag && view_.slider_serial != play_serial_) view_.slider_drag = false;
     const double pos = player_.position();
     if (!view_.slider_drag && duration > 0.0) {
         const int value = static_cast<int>(10000.0 * std::clamp(pos / duration, 0.0, 1.0));
@@ -254,13 +379,36 @@ void App::syncPlaybackControls(bool large) {
         lv_slider_set_value(view_.slider, 0, LV_ANIM_OFF);
     }
     if (large) {
+        const int bar_width = layout::player_dock.progress.w - 2 * layout::progress_inset;
+        const auto [start, width] = tv::chorusPixels(chorus_start_ms_, chorus_end_ms_, duration * 1000.0, bar_width);
+        tv::shown(view_.chorus_marker, !loading && width > 0);
+        if (width > 0 && (view_.chorus_x != start || view_.chorus_width != width)) {
+            view_.chorus_x = start;
+            view_.chorus_width = width;
+            lv_obj_set_x(view_.chorus_marker, layout::player_dock.progress.x + layout::progress_inset + start);
+            lv_obj_set_width(view_.chorus_marker, width);
+        }
         const double shown = view_.slider_drag ? duration * lv_slider_get_value(view_.slider) / 10000.0 : pos;
         setLabel(view_.elapsed, timeLabel(shown));
         setLabel(view_.duration, timeLabel(duration));
-        setLabel(view_.control_hint, player_controls_focused_ ? hints[player_control_index_] : "");
-        if (!queue_drawer_open_) focusView(player_dock_hidden_ ? nullptr :
-            player_controls_focused_ ? view_.controls[player_control_index_].box : view_.slider);
+        const auto control = layout::control_order[player_control_index_];
+        setLabel(view_.control_hint, player_more_focused_ ? "更多操作" : player_artist_focused_ ? "查看歌手" :
+            !player_controls_focused_ ? std::string{} : control == Control::Effect ? effectsHint() : hints[static_cast<int>(control)]);
+        if (!queue_drawer_open_) {
+            auto *focus = player_more_focused_ ? view_.player_more : player_artist_focused_ ? view_.artist_btn : player_controls_focused_ ?
+                view_.controls[static_cast<int>(control)].box : view_.slider;
+            focusView(input_barrier_.active() ? nullptr : focus);
+        }
     }
+}
+
+void App::bindArtistButton(lv_obj_t *obj) {
+    view_.artist_btn = obj;
+    tv::focusStyle(obj);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(tv::glass), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_60, LV_STATE_PRESSED);
+    bindClick(obj, {ViewCommand::OpenCurrentArtist}, LV_EVENT_SHORT_CLICKED);
 }
 
 void App::buildPlayerView() {
@@ -269,22 +417,22 @@ void App::buildPlayerView() {
     tv::gradient(root, 0x392c43, tv::bg);
     const auto style = static_cast<PlayerStyle>(settings_.player_style);
     const bool immersive = style == PlayerStyle::Immersive;
-    if (style != PlayerStyle::Lyrics) {
-        const auto disc = immersive ? layout::disc_immersive : layout::disc_vinyl;
-        const auto art = immersive ? layout::disc_immersive_cover : layout::disc_vinyl_cover;
+    if (style == PlayerStyle::FallCover) {
+        view_.cover = makeArtwork(root, layout::fall_cover, cover_url_, layout::width, 0);
+        auto *shade = tv::panel(root, layout::fall_cover);
+        tv::gradient(shade, 0x11131c, 0x080910, LV_OPA_50, LV_OPA_COVER);
+        view_.title = makeLabel(root, layout::fall_title, {}, 54, tv::white, true);
+        view_.subtitle = makeLabel(root, layout::fall_artist, {}, 26, tv::secondary, true);
+        lv_obj_set_style_radius(view_.subtitle, 12, 0);
+        bindArtistButton(view_.subtitle);
+        view_.immersive_lyric = makeLabel(root, layout::fall_lyric, {}, 29, tv::white, true);
+        lyricHighlightStyle(view_.immersive_lyric);
+        view_.fall_lyric_second = makeLabel(root, layout::fall_lyric_second, {}, 22, tv::secondary, true);
+    } else if (style != PlayerStyle::Lyrics) {
         const auto arm = immersive ? layout::tonearm_immersive : layout::tonearm_vinyl;
         const auto stage = immersive ? layout::immersive_stage : layout::vinyl_stage;
         view_.disc_stage = tv::panel(root, stage, 0, tv::bg, LV_OPA_TRANSP);
-        view_.disc.image = lv_image_create(view_.disc_stage);
-        lv_obj_remove_flag(view_.disc.image, LV_OBJ_FLAG_CLICKABLE);
-        tv::place(view_.disc.image, tv::relative(disc, stage));
-        lv_image_set_inner_align(view_.disc.image, LV_IMAGE_ALIGN_CENTER);
-        lv_image_set_antialias(view_.disc.image, true);
-        setIcon(view_.disc, "disc");
-        lv_image_set_scale(view_.disc.image, (disc.w * LV_SCALE_NONE + 256) / 512);
-        view_.cover = makeArtwork(view_.disc_stage, tv::relative(art, stage), cover_url_, 640, LV_RADIUS_CIRCLE);
-        const SDL_Rect spindle{disc.x + disc.w / 2 - 6, disc.y + disc.h / 2 - 6, 12, 12};
-        tv::panel(view_.disc_stage, tv::relative(spindle, stage), LV_RADIUS_CIRCLE, 0x211d24);
+        view_.disc = buildDiscGroup(disc_failed_cover_ ? *disc_failed_cover_ : cover_url_);
         view_.arm.image = lv_image_create(view_.disc_stage);
         lv_obj_remove_flag(view_.arm.image, LV_OBJ_FLAG_CLICKABLE);
         tv::place(view_.arm.image, tv::relative(arm, stage));
@@ -294,128 +442,178 @@ void App::buildPlayerView() {
         lv_image_set_pivot(view_.arm.image, layout::tonearm_pivot.x, layout::tonearm_pivot.y);
         if (immersive) {
             view_.immersive_title = makeLabel(root, layout::immersive_title, {}, 25, tv::white, true);
+            lv_obj_set_style_radius(view_.immersive_title, 10, 0);
+            bindArtistButton(view_.immersive_title);
             view_.immersive_lyric = makeLabel(root, layout::immersive_lyric, {}, 23, tv::secondary, true);
             lyricHighlightStyle(view_.immersive_lyric);
         } else {
             const auto info = layout::player_dock.identity;
             view_.title = makeLabel(root, {info.x, info.y + 8, info.w, 58}, {}, 41);
-            view_.subtitle = makeLabel(root, {info.x, info.y + 73, info.w, 39}, {}, 25, tv::secondary);
-            auto *status = tv::panel(root, {info.x, info.y + 116, 320, 32}, LV_RADIUS_CIRCLE, tv::glass);
-            view_.now_title = makeLabel(status, {8, 5, 304, 24}, {}, 17, tv::white, true);
+            const auto artist = layout::vinyl_artist;
+            auto *artist_btn = tv::panel(root, artist, 10, tv::surface, LV_OPA_TRANSP);
+            bindArtistButton(artist_btn);
+            view_.subtitle = makeLabel(artist_btn, {8, 4, artist.w - 16, 34}, {}, 25, tv::secondary);
+            view_.vinyl_status = tv::panel(root, layout::vinyl_status, LV_RADIUS_CIRCLE, tv::glass);
+            bindClick(view_.vinyl_status, {ViewCommand::EffectsOpen});
+            view_.now_title = makeLabel(view_.vinyl_status, {8, 5, 434, 24}, {}, 17, tv::white, true);
             buildLyricPane(root, layout::vinyl_lyrics, false, true);
         }
     } else {
         const auto badge = layout::mini_disc_badge;
         view_.mini_badge = tv::panel(root, badge, 18, tv::surface, LV_OPA_80);
-        view_.disc.image = lv_image_create(view_.mini_badge);
-        lv_obj_remove_flag(view_.disc.image, LV_OBJ_FLAG_CLICKABLE);
-        tv::place(view_.disc.image, layout::lyric_disc);
-        lv_image_set_inner_align(view_.disc.image, LV_IMAGE_ALIGN_CENTER);
-        lv_image_set_antialias(view_.disc.image, true);
-        setIcon(view_.disc, "disc");
-        lv_image_set_scale(view_.disc.image, layout::lyric_disc.w * LV_SCALE_NONE / 512);
-        view_.cover = makeArtwork(view_.mini_badge, layout::lyric_disc_cover, cover_url_, 160, LV_RADIUS_CIRCLE);
-        view_.title = makeLabel(view_.mini_badge, {79, 12, badge.w - 92, 27}, {}, 19);
-        view_.subtitle = makeLabel(view_.mini_badge, {79, 41, badge.w - 92, 23}, {}, 15, tv::secondary);
+        auto *disc_switch = tv::panel(view_.mini_badge, layout::mini_disc_switch, 18, tv::glass, LV_OPA_TRANSP);
+        lv_obj_set_style_bg_opa(disc_switch, LV_OPA_60, LV_STATE_PRESSED);
+        bindClick(disc_switch, {ViewCommand::VinylStyle}, LV_EVENT_SHORT_CLICKED);
+        view_.mini_disc.image = lv_image_create(disc_switch);
+        lv_obj_remove_flag(view_.mini_disc.image, LV_OBJ_FLAG_CLICKABLE);
+        tv::place(view_.mini_disc.image, layout::lyric_disc);
+        lv_image_set_inner_align(view_.mini_disc.image, LV_IMAGE_ALIGN_CENTER);
+        lv_image_set_antialias(view_.mini_disc.image, true);
+        setIcon(view_.mini_disc, "disc");
+        lv_image_set_scale(view_.mini_disc.image, layout::lyric_disc.w * LV_SCALE_NONE / 512);
+        view_.cover = makeArtwork(disc_switch, layout::lyric_disc_cover, cover_url_, 160, LV_RADIUS_CIRCLE);
+        auto *artist_btn = tv::panel(view_.mini_badge, layout::mini_disc_artist, 15, tv::surface, LV_OPA_TRANSP);
+        bindArtistButton(artist_btn);
+        view_.title = makeLabel(artist_btn, {5, 12, badge.w - 92, 27}, {}, 19);
+        view_.subtitle = makeLabel(artist_btn, {5, 41, badge.w - 92, 23}, {}, 15, tv::secondary);
         buildLyricPane(root, layout::full_lyrics_viewport, true, false);
-        bindClick(view_.lyric_pane, {ViewCommand::PureLyricsEnter});
-        bindClick(view_.lyric_status, {ViewCommand::PureLyricsEnter});
-        bindClick(root, {ViewCommand::PureLyricsEnter});
-        lv_obj_remove_flag(root, LV_OBJ_FLAG_CLICKABLE);
+        bindClick(view_.lyric_pane, {ViewCommand::PureModeEnter}, LV_EVENT_SHORT_CLICKED);
+        bindClick(view_.lyric_status, {ViewCommand::PureModeEnter}, LV_EVENT_SHORT_CLICKED);
+        bindClick(root, {ViewCommand::PureModeEnter}, LV_EVENT_SHORT_CLICKED);
     }
-    view_.top_bar = tv::panel(root, {0, 0, layout::width, 78}, 0, tv::bg, LV_OPA_TRANSP);
-    buildBack(view_.top_bar, styleLabel());
-    if (style == PlayerStyle::Lyrics) {
-        auto *toggle = makeButton(view_.top_bar, layout::pure_lyrics_button, {ViewCommand::PureLyricsEnter}, "纯净模式").box;
-        lv_obj_set_style_radius(toggle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    }
+    view_.top_bar = tv::panel(root, layout::player_top_bar, 0, tv::bg, LV_OPA_TRANSP);
+    buildBack(view_.top_bar);
+    view_.player_more = makeButton(view_.top_bar, layout::player_more_button,
+                                   {ViewCommand::OpenMoreActions}, "更多").box;
+    auto *pure = makeButton(view_.top_bar, layout::pure_mode_button, {ViewCommand::PureModeEnter}, "纯净模式").box;
+    auto *screen_off = makeButton(view_.top_bar, layout::screen_off_button, {ViewCommand::ScreenOff}, "息屏").box;
+    lv_obj_set_style_radius(pure, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_radius(screen_off, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     view_.dock = tv::panel(root, {0, 0, layout::width, layout::height}, 0, tv::bg, LV_OPA_TRANSP);
     buildPlaybackControls(view_.dock, layout::player_dock);
     buildQueueDrawer(root);
 }
 
-void App::enterPureLyrics() {
-    if (screen_ != Screen::Player || settings_.player_style != static_cast<int>(PlayerStyle::Lyrics) ||
-        pure_lyrics_mode_ || queue_drawer_open_) return;
+void App::enterPureMode() {
+    if (screen_ != Screen::Player || screen_off_ || pure_mode_ || queue_drawer_open_ || playerModalOpen()) return;
+    if (artist_request_ || detail_request_) cancelBrowseTasks();
     cancelTouch();
-    pure_lyrics_mode_ = true;
-    toast("已进入纯净歌词，按任意键或触屏恢复");
+    lv_port_.blockPointer(true);
+    player_more_focused_ = player_artist_focused_ = false;
+    pure_mode_ = true;
+    view_.slider_drag = false;
+    toast_until_ = volume_until_ = 0;
+}
+
+void App::leavePureMode(double now) {
+    pure_mode_ = false;
+    player_artist_focused_ = false;
+    player_last_input_ = now;
+    cancelDiscGesture(now);
+    lockInput(now, 0.22);
 }
 
 void App::updatePlayerVisuals(double now) {
     const double step = player_frame_at_ > 0.0 ? std::clamp(now - player_frame_at_, 0.0, 0.1) : 0.0;
     player_frame_at_ = now;
     if (screen_ != Screen::Player) return;
-    pure_lyrics_progress_ = std::clamp(pure_lyrics_progress_ + (pure_lyrics_mode_ ? 1 : -1) * step / 0.22, 0.0, 1.0);
-    player_dock_hidden_ = settings_.player_style == static_cast<int>(PlayerStyle::Immersive) &&
-                          settings_.auto_immersive && !queue_drawer_open_ && quality_picker_index_ < 0 && !view_.slider_drag &&
-                          now - player_last_input_ >= 8.0;
+    if (!pure_mode_ && settings_.player_style == static_cast<int>(PlayerStyle::Immersive) &&
+        settings_.auto_immersive && !queue_drawer_open_ && !playerModalOpen() && !input_barrier_.active() &&
+        !artist_request_ && !view_.slider_drag && !raw_touch_.count && now - player_last_input_ >= 8.0) {
+        enterPureMode();
+    }
+    pure_progress_ = std::clamp(pure_progress_ + (pure_mode_ ? 1 : -1) * step / 0.22, 0.0, 1.0);
     const bool playing = player_.state() == Player::State::Playing;
-    if (playing) disc_angle_ = std::fmod(disc_angle_ + 22.0 * step, 360.0);
-    const double target = playing ? 0.0 : -22.0;
-    tonearm_angle_ += (target - tonearm_angle_) * (1.0 - std::exp(-11.0 * step));
+    if (playing && disc_motion_.phase != DiscPhase::Drag)
+        disc_angle_ = std::fmod(disc_angle_ + 22.0 * step, 360.0);
+    const bool on_record = playing && disc_motion_.phase == DiscPhase::Rest;
+    const double target = on_record ? 0.0 : -22.0;
+    const double travel = (on_record ? 165 : 220) * step;
+    tonearm_angle_ += std::clamp(target - tonearm_angle_, -travel, travel);
 }
 
 void App::syncPlayerView() {
-    setAtmosphere(view_.background, cover_url_, 640);
-    setArtwork(view_.cover, cover_url_);
+    const double now = clockSeconds();
+    if (!view_.fall_lyric_second) setAtmosphere(view_.background, cover_url_);
+    if (view_.disc.box) setArtwork(view_.disc.cover, disc_failed_cover_ ? *disc_failed_cover_ : cover_url_);
+    else setArtwork(view_.cover, cover_url_);
     const auto title = playing_id_ ? player_.title() : serial_play_pending_ ? "正在获取播放地址…" : "未在播放";
-    const auto artist = playing_id_ ? player_.artist() : std::string{};
+    const auto *song = currentSong();
+    const bool artist_available = song && !serial_play_pending_;
+    const std::string artist = song ? song->artist : std::string{};
+    if (!song) player_artist_focused_ = false;
     setLabel(view_.title, title);
-    setLabel(view_.subtitle, artist);
+    setLabel(view_.subtitle, song ? (artist.empty() ? "查看歌手" : artist) + std::string(" ›") : std::string{});
+    tv::enabled(view_.artist_btn, artist_available && !pure_mode_ && !input_barrier_.active());
     const auto quality = active_quality_ >= 0 ? active_quality_ : settings_.quality_index;
-    setLabel(view_.now_title, std::string(player_.cached() ? "歌曲缓存" : qualityFullLabel(quality)) +
+    const auto *quality_label = player_.cached() ? "歌曲缓存" :
+        song && active_quality_ < 0 ? "音质未知" : qualityFullLabel(quality);
+    setLabel(view_.now_title, std::string(quality_label) +
                              " · " + effectsLabel());
     const bool lyric_style = settings_.player_style == static_cast<int>(PlayerStyle::Lyrics);
-    if (view_.disc.image && !pure_lyrics_mode_) {
+    if (view_.disc.box) {
+        syncDiscGroups(now);
+        const int angle = (static_cast<int>(std::lround(tonearm_angle_ * 10.0)) + 3600) % 3600;
+        if (lv_image_get_rotation(view_.arm.image) != angle) lv_image_set_rotation(view_.arm.image, angle);
+    } else if (view_.mini_disc.image && !pure_mode_) {
         const int angle = static_cast<int>(std::lround(disc_angle_ * 10.0)) % 3600;
-        const bool disc_moved = lv_image_get_rotation(view_.disc.image) != angle;
-        if (disc_moved) {
-            lv_image_set_rotation(view_.disc.image, angle);
+        if (lv_image_get_rotation(view_.mini_disc.image) != angle) {
+            lv_image_set_rotation(view_.mini_disc.image, angle);
             lv_image_set_rotation(view_.cover, angle);
         }
-        const int arm_angle = (static_cast<int>(std::lround(tonearm_angle_ * 10.0)) + 3600) % 3600;
-        const bool arm_moved = view_.arm.image && lv_image_get_rotation(view_.arm.image) != arm_angle;
-        if (arm_moved) lv_image_set_rotation(view_.arm.image, arm_angle);
-        if (disc_moved || arm_moved) {
-            lv_obj_invalidate(view_.disc_stage ? view_.disc_stage : view_.mini_badge);
-            lv_obj_invalidate(lv_obj_get_parent(view_.cover));
-        }
     }
-    if (view_.immersive_title) {
-        setLabel(view_.immersive_title, artist.empty() ? title : title + "  ·  " + artist);
+    syncPureLayout();
+    if (view_.fall_lyric_second) {
+        const double position = player_.position();
+        const int active = currentLyric(position);
+        setLabel(view_.immersive_lyric, active >= 0 ? lyrics_[active].text : lyrics_.empty() ? lyricMessage() : "");
+        std::string second;
+        if (active >= 0 && settings_.lyric_display < 2) second = lyrics_[active].translation;
+        if (active >= 0 && second.empty() && settings_.lyric_display == 0) second = lyrics_[active].roman;
+        if (second.empty() && active + 1 < static_cast<int>(lyrics_.size())) second = lyrics_[active + 1].text;
+        setLabel(view_.fall_lyric_second, second);
+        syncLyricHighlight(view_.immersive_lyric, active, position);
+    } else if (view_.immersive_title) {
+        setLabel(view_.immersive_title, !song ? title : artist.empty() ? title + " ›" : title + "  ·  " + artist + " ›");
         const int active = currentLyric(player_.position());
         setLabel(view_.immersive_lyric, active >= 0 ? lyrics_[active].text : lyrics_.empty() ? lyricMessage() : "");
         syncLyricHighlight(view_.immersive_lyric, active, player_.position());
     } else {
-        if (lyric_style) syncPureLyricsViewport();
         syncLyricsView(lyric_style, !lyric_style);
     }
-    tv::shown(view_.top_bar, !pure_lyrics_mode_);
-    tv::shown(view_.mini_badge, !pure_lyrics_mode_);
-    tv::shown(view_.dock, !player_dock_hidden_ && !pure_lyrics_mode_);
-    if (pure_lyrics_mode_) focusView(nullptr);
+    const bool chrome = !pure_mode_ && pure_progress_ == 0;
+    tv::shown(view_.top_bar, chrome);
+    tv::shown(view_.mini_badge, chrome);
+    tv::shown(view_.vinyl_status, chrome);
+    tv::shown(view_.dock, chrome);
+    if (!chrome) focusView(nullptr);
     else syncPlaybackControls(true);
     syncQueueDrawer();
 }
 
-void App::syncPureLyricsViewport() {
-    if (pure_lyrics_mode_) lv_obj_add_flag(view_.root, LV_OBJ_FLAG_CLICKABLE);
-    else lv_obj_remove_flag(view_.root, LV_OBJ_FLAG_CLICKABLE);
-    const double linear = pure_lyrics_progress_;
-    const double eased = linear * linear * (3 - 2 * linear);
-    const int progress = static_cast<int>(std::lround(256 * eased));
-    if (progress == view_.lyric_viewport_step) return;
-    view_.lyric_viewport_step = progress;
-    auto area = layout::full_lyrics_viewport;
-    const auto clean = layout::clean_lyrics_viewport;
-    area.y += (clean.y - area.y) * progress / 256;
-    area.h += (clean.h - area.h) * progress / 256;
-    tv::place(view_.lyric_pane, area);
-    lv_obj_set_style_pad_top(view_.lyric_pane, area.h / 2, 0);
-    lv_obj_set_style_pad_bottom(view_.lyric_pane, area.h / 2, 0);
-    lv_obj_set_y(view_.lyric_status, area.y + area.h / 2 - 19);
-    view_.lyric_recenter = true;
+void App::syncPureLayout() {
+    if (!view_.immersive_title && !view_.fall_lyric_second) return;
+    const int progress = static_cast<int>(std::lround(256 * playback::ease(pure_progress_)));
+    if (progress == view_.pure_layout_step) return;
+    view_.pure_layout_step = progress;
+    auto interpolate = [progress](SDL_Rect area, SDL_Rect clean) {
+        area.y += (clean.y - area.y) * progress / 256;
+        area.h += (clean.h - area.h) * progress / 256;
+        return area;
+    };
+    if (view_.fall_lyric_second) {
+        const auto move = [&](lv_obj_t *obj, SDL_Rect normal) {
+            normal.y += progress * layout::fall_pure_offset / 256;
+            tv::place(obj, normal);
+        };
+        move(view_.title, layout::fall_title);
+        move(view_.subtitle, layout::fall_artist);
+        move(view_.immersive_lyric, layout::fall_lyric);
+        move(view_.fall_lyric_second, layout::fall_lyric_second);
+        return;
+    }
+    tv::place(view_.immersive_title, interpolate(layout::immersive_title, layout::clean_immersive_title));
+    tv::place(view_.immersive_lyric, interpolate(layout::immersive_lyric, layout::clean_immersive_lyric));
 }
 
 void App::buildLyricPane(lv_obj_t *parent, SDL_Rect box, bool centered, bool compact) {
@@ -427,8 +625,17 @@ void App::buildLyricPane(lv_obj_t *parent, SDL_Rect box, bool centered, bool com
     lv_obj_set_style_pad_top(view_.lyric_pane, box.h / 2, 0);
     lv_obj_set_style_pad_bottom(view_.lyric_pane, box.h / 2, 0);
     lv_obj_set_style_pad_row(view_.lyric_pane, compact ? 7 : 20, 0);
+    lv_obj_add_event_cb(view_.lyric_pane, &App::lyricScrolled, LV_EVENT_SCROLL, this);
     view_.lyric_status = makeLabel(parent, {box.x, box.y + box.h / 2 - 19, box.w, 50}, {},
                                   compact ? 20 : 25, tv::secondary, centered);
+}
+
+void App::lyricScrolled(lv_event_t *event) {
+    auto &app = *static_cast<App *>(lv_event_get_user_data(event));
+    auto *pane = lv_event_get_current_target_obj(event);
+    if (app.lv_port_.touchActive() && lv_indev_get_scroll_obj(app.lv_port_.pointer()) == pane) {
+        app.view_.lyric_manual_until = clockSeconds() + 3.6;
+    }
 }
 
 void App::syncLyricsView(bool centered, bool compact) {
@@ -444,9 +651,13 @@ void App::syncLyricsView(bool centered, bool compact) {
         lv_obj_clean(pane);
         view_.lyrics.clear();
         const int width = (compact ? layout::vinyl_lyrics.w : layout::full_lyrics_viewport.w) - 6;
-        for (const auto &line : lyrics_) {
+        for (int i = 0; i < static_cast<int>(lyrics_.size()); ++i) {
+            const auto &line = lyrics_[i];
             LvLyricRow row;
-            row.box = tv::panel(pane, {0, 0, width, LV_SIZE_CONTENT}, 0, tv::bg, LV_OPA_TRANSP);
+            row.box = tv::panel(pane, {0, 0, width, LV_SIZE_CONTENT}, 8, tv::glass, LV_OPA_TRANSP);
+            lv_obj_add_flag(row.box, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+            lv_obj_set_style_bg_opa(row.box, LV_OPA_30, LV_STATE_PRESSED);
+            bindClick(row.box, {ViewCommand::LyricSeek, i}, LV_EVENT_SHORT_CLICKED);
             lv_obj_set_flex_flow(row.box, LV_FLEX_FLOW_COLUMN);
             lv_obj_set_style_pad_row(row.box, 3, 0);
             row.main = makeLabel(row.box, {0, 0, width, LV_SIZE_CONTENT}, line.text, compact ? kMiniLyrics : 31, tv::white, centered);
@@ -461,11 +672,15 @@ void App::syncLyricsView(bool centered, bool compact) {
         }
         view_.lyric_revision = lyric_revision_;
         view_.lyric_active = -2;
+        view_.lyric_manual_until = 0;
     }
     const double position = player_.position();
     const int active = currentLyric(position);
     if (active >= 0) syncLyricHighlight(view_.lyrics[active].main, active, position);
-    if (active == view_.lyric_active && !view_.lyric_recenter) return;
+    const bool touching = lv_port_.touchActive() || raw_touch_.count;
+    const bool manual = view_.lyric_manual_until > 0;
+    const bool restore = manual && !touching && clockSeconds() >= view_.lyric_manual_until;
+    if (active == view_.lyric_active && !view_.lyric_recenter && !restore) return;
     const int previous = view_.lyric_active;
     if (active != previous && previous >= 0) syncLyricHighlight(view_.lyrics[previous].main, -1, position);
     view_.lyric_active = active;
@@ -484,14 +699,19 @@ void App::syncLyricsView(bool centered, bool compact) {
     } else {
         for (int i = -2; i <= 2; ++i) { highlight(previous + i); highlight(active + i); }
     }
+    if (touching || (manual && !restore) || lv_obj_is_scrolling(pane)) {
+        if (!manual) view_.lyric_recenter = true;
+        return;
+    }
     lv_obj_update_layout(pane);
     auto *anchor = view_.lyrics[std::max(0, active)].box;
     lv_area_t row_box{}, pane_box{};
     lv_obj_get_coords(anchor, &row_box);
     lv_obj_get_coords(pane, &pane_box);
     const int dst = lv_obj_get_scroll_y(pane) + (row_box.y1 + row_box.y2 - pane_box.y1 - pane_box.y2) / 2;
-    lv_obj_scroll_to_y(pane, dst, previous == -2 || view_.lyric_recenter ? LV_ANIM_OFF : LV_ANIM_ON);
+    lv_obj_scroll_to_y(pane, dst, !restore && (previous == -2 || view_.lyric_recenter) ? LV_ANIM_OFF : LV_ANIM_ON);
     view_.lyric_recenter = false;
+    view_.lyric_manual_until = 0;
 }
 
 void App::syncLyricHighlight(lv_obj_t *label, int line, double position) {
@@ -509,8 +729,10 @@ void App::buildQueueDrawer(lv_obj_t *root) {
     view_.queue_panel = tv::panel(root, box, 22, tv::surface);
     lv_obj_add_flag(view_.queue_panel, LV_OBJ_FLAG_CLICKABLE);
     tv::gradient(view_.queue_panel, 0x3b2d49, tv::surface);
-    makeLabel(view_.queue_panel, {21, 20, box.w - 95, 38}, "播放队列", 27);
-    view_.queue_close = makeButton(view_.queue_panel, {box.w - 66, 17, 46, 46},
+    makeLabel(view_.queue_panel, layout::queue_title, "播放队列", 27);
+    view_.queue_handoff = makeButton(view_.queue_panel, layout::queue_handoff,
+        {ViewCommand::QueueHandoff}, "后台播放");
+    view_.queue_close = makeButton(view_.queue_panel, layout::queue_close,
         {ViewCommand::QueueClose}, {}, "back").box;
     view_.queue_list = tv::panel(view_.queue_panel, {13, 72, box.w - 26, box.h - 88}, 0, tv::bg, LV_OPA_TRANSP);
     lv_obj_add_flag(view_.queue_list, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_MOMENTUM));
@@ -540,6 +762,8 @@ void App::syncQueueDrawer() {
         }
     }
     if (!queue_drawer_open_) return;
+    setLabel(view_.queue_handoff.label, handoff_pending_ ? "发送中…" : "后台播放");
+    tv::enabled(view_.queue_handoff.box, !handoff_pending_);
     if (view_.queue_revision != queue_revision_) {
         lv_obj_clean(view_.queue_list);
         view_.queue_rows.clear();

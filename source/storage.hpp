@@ -10,10 +10,12 @@
 namespace ntv {
 
 struct UserSettings {
-    int quality_index = 2;       // 0..4: standard/higher/exhigh/lossless/hires
+    static constexpr int player_style_count = 4;
+    int quality_index = 2;       // 0..7, ordered as tv::AudioQuality
     int play_mode = 0;           // 0=Sequential, 1=RepeatOne, 2=Shuffle, 3=Heartbeat
-    int player_style = 0;        // 0=Vinyl, 1=Immersive, 2=Lyrics
-    bool auto_immersive = true;  // hide the immersive vinyl dock after 8s idle
+    int player_style = 0;        // 0=Vinyl, 1=Immersive, 2=Lyrics, 3=FallCover
+    bool auto_immersive = true;  // enter pure mode after 8s idle in immersive vinyl
+    int auto_screen_off = 0;     // 0=Off, 1=1 min, 2=3 min, 3=5 min
     int lyric_display = 0;       // 0=All (trans+roman), 1=Trans only, 2=Main only
     int eq_preset = 0;
     int reverb_preset = 0;

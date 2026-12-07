@@ -1,13 +1,20 @@
 #include "storage.hpp"
+#include "atomic_file.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #include "dsp.hpp"
+#include "playback_interaction.hpp"
+#include "tv_features.hpp"
 
 namespace ntv::storage {
 namespace {
@@ -20,6 +27,28 @@ constexpr const char *kResumePath = "sdmc:/switch/netease-switch/resume.tsv";
 constexpr const char *kSearchPath = "sdmc:/switch/netease-switch/search_history.txt";
 constexpr size_t kMaxRecent = 100;
 constexpr size_t kMaxSearchHistory = 12;
+std::mutex storage_mutex;
+
+bool writeAtomic(const char *path, const std::string &content) {
+    std::lock_guard<std::mutex> lock(storage_mutex);
+    ensureDir();
+    return file::writeAtomic(path, content);
+}
+
+FILE *openSaved(const char *path) {
+    std::lock_guard<std::mutex> lock(storage_mutex);
+    if (auto *stream = std::fopen(path, "rb")) return stream;
+    if (errno == ENOENT) return std::fopen((std::string(path) + ".prev").c_str(), "rb");
+    return nullptr;
+}
+
+void clearSaved(const char *path) {
+    std::lock_guard<std::mutex> lock(storage_mutex);
+    const std::string base(path);
+    std::remove((base + ".tmp").c_str());
+    // Clear the backup first so an interrupted clear cannot resurrect old data.
+    if (std::remove((base + ".prev").c_str()) == 0 || errno == ENOENT) std::remove(path);
+}
 
 std::string sanitizeField(const std::string &in) {
     std::string out;
@@ -73,26 +102,57 @@ int parseInt(const std::string &s, int fallback = 0) {
     return (r.ec == std::errc{} && r.ptr == s.data() + s.size()) ? v : fallback;
 }
 
+void appendSongArtistsColumn(std::string &row, const std::vector<SongArtist> &artists) {
+    if (!artists.empty()) {
+        auto credits = nlohmann::json::array();
+        for (const auto &artist : artists) {
+            if (artist.id && !artist.name.empty()) credits.push_back({{"id", artist.id}, {"name", artist.name}});
+        }
+        if (!credits.empty()) {
+            const auto column = credits.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            row += '\t';
+            row += column;
+        }
+    }
+    row += '\n';
+}
+
+void readSongArtists(const std::vector<std::string> &parts, Song &song) {
+    if (parts.size() > 6) appendSongArtists(nlohmann::json::parse(parts[6], nullptr, false), song.artists);
+}
+
 } // namespace
 
 void ensureDir() {
+#ifdef _WIN32
+    _mkdir("sdmc:/switch");
+    _mkdir(kBaseDir);
+#else
     mkdir("sdmc:/switch", 0777);
     mkdir(kBaseDir, 0777);
+#endif
 }
 
 UserSettings loadSettings() {
     UserSettings s;
-    FILE *f = fopen(kSettingsPath, "rb");
+    FILE *f = openSaved(kSettingsPath);
     if (f) {
         std::string line;
         while (readLine(f, line)) {
             auto parts = splitTab(line);
             if (parts.size() < 2) continue;
-            if (parts[0] == "quality") s.quality_index = std::clamp(parseInt(parts[1], 2), 0, 4);
+            // Ignore obsolete settings such as player_spectrum.
+            if (parts[0] == "quality") s.quality_index = std::clamp(parseInt(parts[1], 2), 0, tv::audio_quality_count - 1);
             else if (parts[0] == "play_mode") s.play_mode = std::clamp(parseInt(parts[1], 0), 0, 3);
             else if (parts[0] == "quality_refresh") s.quality_refresh = parseInt(parts[1], 0) != 0;
-            else if (parts[0] == "player_style") s.player_style = std::clamp(parseInt(parts[1], 0), 0, 2);
+            else if (parts[0] == "player_style")
+                s.player_style = std::clamp(parseInt(parts[1]), 0, UserSettings::player_style_count - 1);
             else if (parts[0] == "auto_immersive") s.auto_immersive = parseInt(parts[1], 1) != 0;
+            else if (parts[0] == "auto_screen_off") {
+                const int option = parseInt(parts[1]);
+                if (option >= 0 && option < static_cast<int>(playback::screen_off_minutes.size()))
+                    s.auto_screen_off = option;
+            }
             else if (parts[0] == "lyric_display") s.lyric_display = std::clamp(parseInt(parts[1], 0), 0, 2);
             else if (parts[0] == "eq") s.eq_preset = std::clamp(parseInt(parts[1]), 0, AudioDsp::eq_count);
             else if (parts[0] == "reverb") s.reverb_preset = std::clamp(parseInt(parts[1]), 0, AudioDsp::reverb_count);
@@ -102,39 +162,40 @@ UserSettings loadSettings() {
     }
 
     // Legacy fallback: quality.txt
-    f = fopen(kLegacyQualityPath, "rb");
+    f = openSaved(kLegacyQualityPath);
     if (f) {
         int q = 2;
-        if (fscanf(f, "%d", &q) == 1) s.quality_index = std::clamp(q, 0, 4);
+        if (fscanf(f, "%d", &q) == 1) s.quality_index = std::clamp(q, 0, tv::audio_quality_count - 1);
         fclose(f);
     }
     return s;
 }
 
 void saveSettings(const UserSettings &s) {
-    ensureDir();
-    FILE *f = fopen(kSettingsPath, "wb");
-    if (!f) return;
-    fprintf(f, "quality\t%d\n", std::clamp(s.quality_index, 0, 4));
-    fprintf(f, "play_mode\t%d\n", std::clamp(s.play_mode, 0, 3));
-    fprintf(f, "quality_refresh\t%d\n", static_cast<int>(s.quality_refresh));
-    fprintf(f, "eq\t%d\n", std::clamp(s.eq_preset, 0, AudioDsp::eq_count));
-    fprintf(f, "reverb\t%d\n", std::clamp(s.reverb_preset, 0, AudioDsp::reverb_count));
-    fprintf(f, "player_style\t%d\n", std::clamp(s.player_style, 0, 2));
-    fprintf(f, "auto_immersive\t%d\n", s.auto_immersive ? 1 : 0);
-    fprintf(f, "lyric_display\t%d\n", std::clamp(s.lyric_display, 0, 2));
-    fclose(f);
-
-    FILE *legacy = fopen(kLegacyQualityPath, "wb");
-    if (legacy) {
-        fprintf(legacy, "%d\n", std::clamp(s.quality_index, 0, 4));
-        fclose(legacy);
-    }
+    std::string content;
+    const auto append = [&](const char *key, int value) {
+        content += key;
+        content += '\t';
+        content += std::to_string(value);
+        content += '\n';
+    };
+    const int quality = std::clamp(s.quality_index, 0, tv::audio_quality_count - 1);
+    append("quality", quality);
+    append("play_mode", std::clamp(s.play_mode, 0, 3));
+    append("quality_refresh", s.quality_refresh);
+    append("eq", std::clamp(s.eq_preset, 0, AudioDsp::eq_count));
+    append("reverb", std::clamp(s.reverb_preset, 0, AudioDsp::reverb_count));
+    append("player_style", std::clamp(s.player_style, 0, UserSettings::player_style_count - 1));
+    append("auto_immersive", s.auto_immersive);
+    append("auto_screen_off", std::clamp(s.auto_screen_off, 0,
+           static_cast<int>(playback::screen_off_minutes.size()) - 1));
+    append("lyric_display", std::clamp(s.lyric_display, 0, 2));
+    if (writeAtomic(kSettingsPath, content)) writeAtomic(kLegacyQualityPath, std::to_string(quality) + '\n');
 }
 
 std::vector<Song> loadRecent() {
     std::vector<Song> out;
-    FILE *f = fopen(kRecentPath, "rb");
+    FILE *f = openSaved(kRecentPath);
     if (!f) return out;
     std::string line;
     while (out.size() < kMaxRecent && readLine(f, line)) {
@@ -147,6 +208,7 @@ std::vector<Song> loadRecent() {
         song.artist = parts[3];
         if (parts.size() >= 5) song.cover_url = parts[4];
         if (parts.size() >= 6) song.album = parts[5];
+        readSongArtists(parts, song);
         if (song.id != 0 && !song.name.empty()) out.push_back(std::move(song));
     }
     fclose(f);
@@ -164,30 +226,25 @@ void pushRecent(std::vector<Song> &list, const Song &song) {
 }
 
 void saveRecent(const std::vector<Song> &list) {
-    ensureDir();
-    FILE *f = fopen(kRecentPath, "wb");
-    if (!f) return;
+    std::string content;
     const size_t limit = std::min(list.size(), kMaxRecent);
     for (size_t i = 0; i < limit; ++i) {
         const auto &s = list[i];
         if (s.id == 0) continue;
-        fprintf(f, "%llu\t%d\t%s\t%s\t%s\t%s\n",
-                static_cast<unsigned long long>(s.id),
-                std::max(0, s.duration_ms),
-                sanitizeField(s.name).c_str(),
-                sanitizeField(s.artist).c_str(),
-                sanitizeField(s.cover_url).c_str(),
-                sanitizeField(s.album).c_str());
+        content += std::to_string(s.id) + '\t' + std::to_string(std::max(0, s.duration_ms)) + '\t' +
+                   sanitizeField(s.name) + '\t' + sanitizeField(s.artist) + '\t' +
+                   sanitizeField(s.cover_url) + '\t' + sanitizeField(s.album);
+        appendSongArtistsColumn(content, s.artists);
     }
-    fclose(f);
+    writeAtomic(kRecentPath, content);
 }
 
 void clearRecent() {
-    remove(kRecentPath);
+    clearSaved(kRecentPath);
 }
 
 std::optional<ResumeState> loadResume() {
-    FILE *f = fopen(kResumePath, "rb");
+    FILE *f = openSaved(kResumePath);
     if (!f) return std::nullopt;
     std::string line;
     const bool ok = readLine(f, line);
@@ -202,6 +259,7 @@ std::optional<ResumeState> loadResume() {
     state.song.name = parts[3];
     state.song.artist = parts[4];
     if (parts.size() >= 6) state.song.cover_url = parts[5];
+    readSongArtists(parts, state.song);
     if (state.song.id == 0 || state.position_ms < 3000 || state.song.name.empty()) {
         return std::nullopt;
     }
@@ -213,26 +271,20 @@ void saveResume(const Song &song, int position_ms, int duration_ms) {
         clearResume();
         return;
     }
-    ensureDir();
-    FILE *f = fopen(kResumePath, "wb");
-    if (!f) return;
-    fprintf(f, "%llu\t%d\t%d\t%s\t%s\t%s\n",
-            static_cast<unsigned long long>(song.id),
-            position_ms,
-            std::max(0, duration_ms),
-            sanitizeField(song.name).c_str(),
-            sanitizeField(song.artist).c_str(),
-            sanitizeField(song.cover_url).c_str());
-    fclose(f);
+    auto content = std::to_string(song.id) + '\t' + std::to_string(position_ms) + '\t' +
+                   std::to_string(std::max(0, duration_ms)) + '\t' + sanitizeField(song.name) + '\t' +
+                   sanitizeField(song.artist) + '\t' + sanitizeField(song.cover_url);
+    appendSongArtistsColumn(content, song.artists);
+    writeAtomic(kResumePath, content);
 }
 
 void clearResume() {
-    remove(kResumePath);
+    clearSaved(kResumePath);
 }
 
 std::vector<std::string> loadSearchHistory() {
     std::vector<std::string> out;
-    FILE *f = fopen(kSearchPath, "rb");
+    FILE *f = openSaved(kSearchPath);
     if (!f) return out;
     std::string line;
     while (out.size() < kMaxSearchHistory && readLine(f, line)) {
@@ -252,18 +304,16 @@ void pushSearchHistory(std::vector<std::string> &history, const std::string &key
 }
 
 void saveSearchHistory(const std::vector<std::string> &history) {
-    ensureDir();
-    FILE *f = fopen(kSearchPath, "wb");
-    if (!f) return;
+    std::string content;
     const size_t limit = std::min(history.size(), kMaxSearchHistory);
     for (size_t i = 0; i < limit; ++i) {
-        if (!history[i].empty()) fprintf(f, "%s\n", sanitizeField(history[i]).c_str());
+        if (!history[i].empty()) content += sanitizeField(history[i]) + '\n';
     }
-    fclose(f);
+    writeAtomic(kSearchPath, content);
 }
 
 void clearSearchHistory() {
-    remove(kSearchPath);
+    clearSaved(kSearchPath);
 }
 
 } // namespace ntv::storage

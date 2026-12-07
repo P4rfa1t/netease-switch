@@ -10,6 +10,8 @@
 #include <map>
 #include <new>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "util.hpp"
 
@@ -109,7 +111,8 @@ struct LvAssets::Impl {
     bool owns_image_library = false;
     std::map<std::string, Image> icons;
     Image placeholder;
-    std::map<std::string, CachedImage> images;
+    std::unordered_map<std::string, CachedImage> images;
+    std::unordered_map<std::string, std::unordered_set<lv_obj_t *>> image_widgets;
     std::list<std::string> recent;
     size_t image_bytes = 0;
     std::map<lv_obj_t *, Binding> bindings;
@@ -155,6 +158,7 @@ struct LvAssets::Impl {
         auto item = self.bindings.find(lv_event_get_current_target_obj(event));
         if (item == self.bindings.end()) return;
         if (item->second.source) dropCache(*item->second.source);
+        self.unindex(item->second.url, item->first);
         self.bindings.erase(item);
     }
 
@@ -164,6 +168,14 @@ struct LvAssets::Impl {
         const auto current = binding.source;
         setSource(obj, current ? current->descriptor() : nullptr);
         if (previous && previous != current) dropCache(*previous);
+    }
+
+    void unindex(const std::string &key, lv_obj_t *obj) {
+        if (key.empty()) return;
+        auto group = image_widgets.find(key);
+        if (group == image_widgets.end()) return;
+        group->second.erase(obj);
+        if (group->second.empty()) image_widgets.erase(group);
     }
 
     bool bind(lv_obj_t *obj, std::string url, const Image &src) {
@@ -176,17 +188,19 @@ struct LvAssets::Impl {
                 return false;
             }
         }
-        item->second.url = std::move(url);
+        if (item->second.url != url) {
+            if (!url.empty()) image_widgets[url].insert(obj);
+            unindex(item->second.url, obj);
+            item->second.url = std::move(url);
+        }
         assign(obj, item->second, src);
         return true;
     }
 
     void refresh(const std::string &url, const Image &src) {
-        for (auto item = bindings.begin(); item != bindings.end();) {
-            auto *obj = item->first;
-            if (item->second.url == url) assign(obj, item->second, src);
-            item = bindings.upper_bound(obj);
-        }
+        const auto group = image_widgets.find(url);
+        if (group == image_widgets.end()) return;
+        for (auto *obj : group->second) assign(obj, bindings.at(obj), src);
     }
 
     void evictOldest() {
@@ -215,15 +229,19 @@ bool LvAssets::init(const char *icon_directory) {
             return false;
         }
         if (!(loaded & IMG_INIT_WEBP)) logf("[lvassets] WebP decoder unavailable");
-        constexpr std::array<const char *, 28> names{
+        constexpr std::array<const char *, 29> names{
             "search", "logout", "back", "play", "pause", "prev", "next", "like", "like_filled",
             "mode_seq", "mode_one", "mode_shuffle", "lyrics", "playing", "recent", "playlist",
             "toplist", "artist", "album", "cover_placeholder", "disc", "tonearm",
-            "settings", "queue", "style", "podcast", "heart_mode", "refresh",
+            "settings", "queue", "style", "effect", "podcast", "heart_mode", "refresh",
         };
         for (const char *name : names) {
             const std::string path = std::string(icon_directory) + "/" + name + ".png";
             Surface surface(IMG_Load(path.c_str()), SDL_FreeSurface);
+            if (surface && std::strcmp(name, "cover_placeholder") == 0) {
+                const auto small = scaleSurface(surface.get(), 24, 24);
+                impl->placeholder = fromSurface(small.get());
+            }
             auto image = fromSurface(surface.get());
             if (!image) {
                 logf("[lvassets] cannot load %s: %s", path.c_str(), IMG_GetError());
@@ -231,7 +249,7 @@ bool LvAssets::init(const char *icon_directory) {
             }
             impl->icons.emplace(name, std::move(image));
         }
-        impl->placeholder = impl->icons.at("cover_placeholder");
+        if (!impl->placeholder) return false;
         impl_ = std::move(impl);
         return true;
     } catch (const std::bad_alloc &) {
@@ -261,6 +279,13 @@ bool LvAssets::bindImage(lv_obj_t *img, const std::string &sized_url) {
     return impl_->bind(img, sized_url, source ? source : impl_->placeholder);
 }
 
+bool LvAssets::hasBoundImage(lv_obj_t *img) const {
+    if (!impl_) return false;
+    const auto it = impl_->bindings.find(img);
+    return it != impl_->bindings.end() && it->second.source && it->second.source != impl_->placeholder &&
+           lv_image_get_src(img) == it->second.source->descriptor();
+}
+
 bool LvAssets::bindIcon(lv_obj_t *img, const std::string &name) {
     if (!impl_ || !lv_is_initialized()) return false;
     const auto found = impl_->icons.find(name);
@@ -287,22 +312,36 @@ bool LvAssets::imageAccent(const std::string &sized_url, uint8_t &r, uint8_t &g,
     return true;
 }
 
-bool LvAssets::onImageReady(const std::string &sized_url, const std::vector<unsigned char> &bytes) {
-    constexpr size_t image_limit = 64;
-    constexpr size_t byte_limit = 64 * 1024 * 1024;
-    if (!impl_ || !lv_is_initialized() || sized_url.empty() || bytes.empty() ||
-        bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+DecodedCover LvAssets::decodeCover(const std::vector<unsigned char> &bytes, CoverStyle style) {
+    if (bytes.empty() || bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        style.width <= 0 || style.height <= 0 || style.width > max_cover_side || style.height > max_cover_side) return {};
+    auto *rw = SDL_RWFromConstMem(bytes.data(), static_cast<int>(bytes.size()));
+    if (!rw) return {};
+    Surface source(IMG_Load_RW(rw, 1), SDL_FreeSurface);
+    if (!source || source->w <= 0 || source->h <= 0) return {};
+    if (source->format->format != SDL_PIXELFORMAT_ARGB8888) {
+        source.reset(SDL_ConvertSurfaceFormat(source.get(), SDL_PIXELFORMAT_ARGB8888, 0));
+        if (!source) return {};
+    }
+    auto image = std::shared_ptr<LvImage>(new LvImage(style.width, style.height));
+    Surface dest(SDL_CreateRGBSurfaceWithFormatFrom(image->pixels_.data(), style.width, style.height, 32,
+                 image->descriptor_.header.stride, SDL_PIXELFORMAT_ARGB8888), SDL_FreeSurface);
+    if (!dest) return {};
+    SDL_SetSurfaceBlendMode(source.get(), SDL_BLENDMODE_NONE);
+    auto crop = coverCrop(source->w, source->h, style);
+    if (SDL_BlitScaled(source.get(), &crop, dest.get(), nullptr) != 0) return {};
+    const auto accent = sampleAccent(dest.get());
+    bakeCover(image->pixels_.data(), style);
+    return {std::move(image), accent};
+}
+
+bool LvAssets::onImageReady(const std::string &sized_url, const DecodedCover &cover) {
+    constexpr size_t image_limit = 128;
+    constexpr size_t byte_limit = 48 * 1024 * 1024;
+    if (!impl_ || !lv_is_initialized() || sized_url.empty() || !cover.image) return false;
     try {
-        auto *rw = SDL_RWFromConstMem(bytes.data(), static_cast<int>(bytes.size()));
-        if (!rw) return false;
-        Surface surface(IMG_Load_RW(rw, 1), SDL_FreeSurface);
-        auto image = fromSurface(surface.get());
-        if (!image) {
-            logf("[lvassets] image decode failed: %s", IMG_GetError());
-            return false;
-        }
-        const SDL_Color accent = sampleAccent(surface.get());
-        const Impl::Image owned(std::move(image));
+        const auto &owned = cover.image;
+        const auto accent = cover.accent;
         auto &store = *impl_;
         auto item = store.images.find(sized_url);
         Impl::Image retired;

@@ -8,73 +8,60 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <unordered_map>
 #include <new>
 #include <set>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
 
+#include "artist_albums.hpp"
+#include "tv_features.hpp"
 #include "crypto.hpp"
 #include "util.hpp"
 
 namespace ntv {
 namespace {
 
-// nlohmann's value()/at()/get() throw on null or type mismatch; an uncaught
-// exception aborts on libnx. Always use these null-safe helpers.
-std::string jsonStr(const nlohmann::json &j, const char *key, const char *fallback = "") {
-    if (!j.is_object()) return fallback;
-    auto it = j.find(key);
-    if (it == j.end() || it->is_null() || !it->is_string()) return fallback;
-    return it->get<std::string>();
+bool cancelled(const std::atomic<bool> *cancel) { return cancel && cancel->load(); }
+
+bool hasCopyrightRestriction(const nlohmann::json &song) {
+    const auto &restriction = tv::field(song, "noCopyrightRcmd");
+    return restriction.is_object() || (restriction.is_boolean() && restriction.get<bool>());
 }
 
-long long jsonInt(const nlohmann::json &j, const char *key, long long fallback = 0) {
-    if (!j.is_object()) return fallback;
-    auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return fallback;
-    if (it->is_number_unsigned()) {
-        const auto v = it->get<uint64_t>();
-        return v > static_cast<uint64_t>(LLONG_MAX) ? fallback : static_cast<long long>(v);
-    }
-    if (it->is_number_integer()) return it->get<long long>();
-    if (it->is_number_float()) {
-        const double value = it->get<double>();
-        if (value >= static_cast<double>(LLONG_MIN) && value < static_cast<double>(LLONG_MAX))
-            return static_cast<long long>(value);
-    }
-    if (it->is_string()) {
-        const auto s = it->get<std::string>();
-        long long v = fallback;
-        const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
-        if (r.ec == std::errc{} && r.ptr == s.data() + s.size()) return v;
-    }
-    return fallback;
+void applyPrivilege(Song &song, const nlohmann::json &privilege) {
+    const auto fee = jsonInt(privilege, "fee", song.fee);
+    if (fee >= 0 && fee <= INT_MAX) song.fee = static_cast<int>(fee);
+    if (jsonInt(privilege, "st") < 0 || hasCopyrightRestriction(privilege)) song.playable = false;
 }
 
-uint64_t jsonId(const nlohmann::json &j, const char *key) {
-    if (!j.is_object()) return 0;
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return 0;
-    if (it->is_number_unsigned()) return it->get<uint64_t>();
-    if (it->is_number_integer()) {
-        const auto value = it->get<int64_t>();
-        return value > 0 ? static_cast<uint64_t>(value) : 0;
+void applyPrivileges(std::vector<Song> &songs, const nlohmann::json &privileges) {
+    if (!privileges.is_array() || songs.empty()) return;
+    std::unordered_map<uint64_t, const nlohmann::json *> by_id;
+    for (const auto &privilege : privileges) {
+        if (const auto id = jsonId(privilege, "id")) by_id.emplace(id, &privilege);
     }
-    if (it->is_string()) {
-        const auto s = it->get<std::string>();
-        uint64_t value = 0;
-        const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
-        if (r.ec == std::errc{} && r.ptr == s.data() + s.size()) return value;
+    for (auto &song : songs) {
+        const auto found = by_id.find(song.id);
+        if (found != by_id.end()) applyPrivilege(song, *found->second);
     }
-    return 0;
 }
 
-bool jsonBool(const nlohmann::json &j, const char *key, bool fallback = false) {
-    if (!j.is_object()) return fallback;
-    auto it = j.find(key);
-    if (it == j.end() || it->is_null() || !it->is_boolean()) return fallback;
-    return it->get<bool>();
+bool pageHasMore(const nlohmann::json &response, const nlohmann::json &wrapper,
+                 std::size_t size, int limit, int offset) {
+    for (const auto *obj : {&tv::field(wrapper, "page"), &wrapper, &response}) {
+        for (const auto *key : {"more", "hasMore"}) {
+            const auto &value = tv::field(*obj, key);
+            if (value.is_boolean()) return value.get<bool>();
+        }
+        for (const auto *key : {"total", "count"}) {
+            const auto total = jsonInt(*obj, key, -1);
+            if (total >= 0) return size && static_cast<long long>(offset) + static_cast<long long>(size) < total;
+        }
+    }
+    return size >= static_cast<std::size_t>(limit);
 }
 
 void appendSong(std::vector<Song> &songs, const nlohmann::json &item) {
@@ -308,30 +295,34 @@ HomeCard parseTvBlockResource(const nlohmann::json &rb) {
     return c;
 }
 
+Playlist parsePlaylist(const nlohmann::json &item, bool subscribed_default = false) {
+    Playlist p;
+    p.id = jsonId(item, "id");
+    if (!p.id) p.id = jsonId(item, "voiceListId");
+    p.name = jsonStr(item, "name");
+    if (p.name.empty()) p.name = jsonStr(item, "voiceListName");
+    p.track_count = static_cast<int>(std::clamp(jsonInt(item, "trackCount", jsonInt(item, "size")), 0LL, 1LL * INT_MAX));
+    p.play_count = jsonInt(item, "playCount");
+    p.special_type = static_cast<int>(std::clamp(jsonInt(item, "specialType"), 0LL, 1LL * INT_MAX));
+    p.subscribed = jsonBool(item, "subscribed", subscribed_default);
+    p.cover_url = trimUrl(jsonStr(item, "coverImgUrl"));
+    if (p.cover_url.empty()) p.cover_url = trimUrl(jsonStr(item, "coverUrl"));
+    if (p.cover_url.empty()) p.cover_url = trimUrl(jsonStr(item, "picUrl"));
+    const auto &creator = tv::field(item, "creator");
+    p.creator_id = jsonId(item, "userId");
+    if (!p.creator_id) p.creator_id = jsonId(creator, "userId");
+    p.creator = jsonStr(creator, "nickname");
+    if (p.creator.empty()) p.creator = jsonStr(item, "updateFrequency");
+    if (p.creator.empty()) p.creator = jsonStr(item, "copywriter");
+    if (p.creator.empty()) p.creator = jsonStr(item, "artistName");
+    return p;
+}
+
 void parsePlaylistArray(const nlohmann::json &arr, std::vector<Playlist> &out, bool subscribed_default = false) {
     if (!arr.is_array()) return;
     for (const auto &item : arr) {
-        if (!item.is_object()) continue;
-        Playlist p;
-        p.id = jsonId(item, "id");
-        if (p.id == 0) p.id = jsonId(item, "voiceListId");
-        p.name = jsonStr(item, "name");
-        if (p.name.empty()) p.name = jsonStr(item, "voiceListName");
-        p.track_count = static_cast<int>(jsonInt(item, "trackCount"));
-        if (p.track_count == 0) p.track_count = static_cast<int>(jsonInt(item, "size"));
-        p.play_count = jsonInt(item, "playCount");
-        p.special_type = static_cast<int>(jsonInt(item, "specialType"));
-        p.subscribed = jsonBool(item, "subscribed", subscribed_default);
-        p.cover_url = trimUrl(jsonStr(item, "coverImgUrl"));
-        if (p.cover_url.empty()) p.cover_url = trimUrl(jsonStr(item, "coverUrl"));
-        if (p.cover_url.empty()) p.cover_url = trimUrl(jsonStr(item, "picUrl"));
-        if (item.contains("creator") && item["creator"].is_object()) {
-            p.creator = jsonStr(item["creator"], "nickname");
-        }
-        if (p.creator.empty()) p.creator = jsonStr(item, "updateFrequency");
-        if (p.creator.empty()) p.creator = jsonStr(item, "copywriter");
-        if (p.creator.empty()) p.creator = jsonStr(item, "artistName");
-        if (p.id != 0 && !p.name.empty()) out.push_back(std::move(p));
+        auto p = parsePlaylist(item, subscribed_default);
+        if (p.id && !p.name.empty()) out.push_back(std::move(p));
     }
 }
 
@@ -475,18 +466,53 @@ nlohmann::json NetEaseApi::call(const std::string &path, const nlohmann::json &b
     return nlohmann::json::object();
 }
 
+void appendSongArtists(const nlohmann::json &array, std::vector<SongArtist> &out) {
+    if (!array.is_array()) return;
+    for (const auto &entry : array) {
+        const auto id = jsonId(entry, "id");
+        auto name = jsonStr(entry, "name");
+        if (!id || name.empty() || std::any_of(out.begin(), out.end(), [id](const SongArtist &artist) {
+                return artist.id == id;
+            })) continue;
+        out.push_back({id, std::move(name)});
+    }
+}
+
 Song NetEaseApi::parseSong(const nlohmann::json &j) {
     Song s;
     if (!j.is_object()) return s;
     s.id = jsonId(j, "id");
     s.name = jsonStr(j, "name");
     s.artist = joinArtists(j);
+    for (const auto *key : {"ar", "artists"}) {
+        const auto credits = j.find(key);
+        if (credits != j.end()) appendSongArtists(*credits, s.artists);
+    }
     s.album = albumName(j);
     s.cover_url = coverUrl(j);
     auto duration = jsonInt(j, "dt");
     if (duration <= 0) duration = jsonInt(j, "duration");
     if (duration > 0 && duration <= INT_MAX) s.duration_ms = static_cast<int>(duration);
+    s.fee = static_cast<int>(std::clamp(jsonInt(j, "fee"), 0LL, 1LL * INT_MAX));
+    s.playable = !hasCopyrightRestriction(j);
+    applyPrivilege(s, tv::field(j, "privilege"));
     return s;
+}
+
+bool NetEaseApi::songArtists(uint64_t song_id, std::vector<SongArtist> &out, const std::atomic<bool> *cancel) {
+    out.clear();
+    if (!song_id || (cancel && cancel->load())) return false;
+    const auto ids = nlohmann::json::array({{{"id", song_id}}});
+    const auto response = call("v3/song/detail", {{"c", ids.dump()}}, nullptr, cancel);
+    if ((cancel && cancel->load()) || jsonInt(response, "code") != 200) return false;
+    const auto songs = response.find("songs");
+    if (songs == response.end() || !songs->is_array()) return false;
+    for (const auto &item : *songs) {
+        if (jsonId(item, "id") != song_id) continue;
+        out = parseSong(item).artists;
+        return !out.empty();
+    }
+    return false;
 }
 
 bool NetEaseApi::loggedIn() const {
@@ -747,24 +773,84 @@ bool NetEaseApi::playlistSquare(const std::string &category, std::vector<Playlis
                                 const std::atomic<bool> *cancel) {
     out.clear();
     nlohmann::json body = {{"n", "30"}};
-    if (!category.empty() && category != "精选" && category != "全部") body["cat"] = category;
+    const auto tag = category == tv::atmosphere_category ? std::string(tv::atmosphere_tag) : category;
+    if (!tag.empty() && tag != "精选" && tag != "全部") body["cat"] = tag;
     auto j = call("playlist/tv/category/list", body, nullptr, cancel);
-    if (j.contains("data") && j["data"].is_object() &&
-        j["data"].contains("playlists") && j["data"]["playlists"].is_array()) {
-        parsePlaylistArray(j["data"]["playlists"], out, false);
-        if (!out.empty()) return true;
+    parsePlaylistArray(tv::field(tv::field(j, "data"), "playlists"), out);
+    if (out.empty()) parsePlaylistArray(tv::field(j, "playlists"), out);
+    if (cancelled(cancel)) return false;
+    if (!out.empty()) return true;
+    if (tag == tv::atmosphere_tag) {
+        const auto scene = call("playlist/list", {{"cat", tag}, {"limit", "30"}, {"offset", "0"},
+                               {"order", "hot"}}, nullptr, cancel);
+        parsePlaylistArray(tv::field(scene, "playlists"), out);
+        return !out.empty() && !cancelled(cancel);
     }
     return category == "精选" && recommendPlaylists(out, cancel);
 }
 
+bool NetEaseApi::heartbeatRecommendations(uint64_t song_id, uint64_t liked_playlist_id,
+                                          const std::vector<uint64_t> &exclude_ids, int want,
+                                          std::vector<Song> &out, const std::atomic<bool> *cancel) {
+    out.clear();
+    std::set<uint64_t> seen(exclude_ids.begin(), exclude_ids.end());
+    seen.insert(song_id);
+    const auto collect = [&](const nlohmann::json &items, const char *wrapper) {
+        if (!items.is_array()) return;
+        for (const auto &entry : items) {
+            if (!entry.is_object()) continue;
+            const auto item = wrapper ? entry.find(wrapper) : entry.end();
+            const auto &data = item == entry.end() ? entry : *item;
+            if (!data.is_object()) continue;
+            auto song = parseSong(data);
+            if (!song.id || !seen.insert(song.id).second) continue;
+            out.push_back(std::move(song));
+            if (static_cast<int>(out.size()) >= want) break;
+        }
+    };
+    const auto cancelled = [&] { return cancel && cancel->load(); };
+    const auto similar = [&] {
+        auto response = call("v1/discovery/simiSong", {{"songid", song_id}, {"limit", want}, {"offset", 0}},
+                             nullptr, cancel);
+        const auto songs = response.find("songs");
+        if (songs != response.end()) collect(*songs, nullptr);
+        return jsonInt(response, "code") == 200;
+    };
+    bool valid_response = false;
+    if (song_id && liked_playlist_id && uid_ && !cancelled()) {
+        const auto response = call("playmode/intelligence/list",
+            {{"songId", song_id}, {"startMusicId", song_id}, {"playlistId", liked_playlist_id},
+             {"type", "fromPlayOne"}, {"count", want}}, nullptr, cancel);
+        const auto data = response.find("data");
+        if (data != response.end()) collect(*data, "songInfo");
+        if (jsonInt(response, "code") == 200) valid_response = true;
+        if (!out.empty()) return !cancelled();
+    }
+    if (!uid_ && song_id && !cancelled()) {
+        valid_response = similar();
+        if (!out.empty()) return !cancelled();
+    }
+    if (uid_ && !cancelled()) {
+        valid_response = tvHeartbeatSongs(exclude_ids, want, 2, out, cancel) || valid_response;
+        if (!out.empty()) return !cancelled();
+    }
+    if (uid_ && song_id && !cancelled()) valid_response = similar() || valid_response;
+    return !cancelled() && (valid_response || !out.empty());
+}
+
 bool NetEaseApi::heartBeatSongs(const std::vector<uint64_t> &exclude_ids, int want,
                                 std::vector<Song> &out, const std::atomic<bool> *cancel) {
+    return tvHeartbeatSongs(exclude_ids, want, 6, out, cancel) && !out.empty();
+}
+
+bool NetEaseApi::tvHeartbeatSongs(const std::vector<uint64_t> &exclude_ids, int want, int rounds,
+                                  std::vector<Song> &out, const std::atomic<bool> *cancel) {
     out.clear();
     if (want <= 0) want = 24;
     std::set<uint64_t> seen(exclude_ids.begin(), exclude_ids.end());
     std::vector<uint64_t> exclude = exclude_ids;
 
-    for (int round = 0; round < 6 && static_cast<int>(out.size()) < want; ++round) {
+    for (int round = 0; round < rounds && static_cast<int>(out.size()) < want; ++round) {
         if (cancel && cancel->load()) return false;
         nlohmann::json body = {{"limit", "30"}};
         if (!exclude.empty()) {
@@ -798,7 +884,7 @@ bool NetEaseApi::heartBeatSongs(const std::vector<uint64_t> &exclude_ids, int wa
         }
         if (added == 0 && exclude.empty()) break;
     }
-    return !out.empty();
+    return !(cancel && cancel->load());
 }
 
 bool NetEaseApi::newSongs(std::vector<Song> &out, const std::atomic<bool> *cancel) {
@@ -815,45 +901,162 @@ bool NetEaseApi::newSongs(std::vector<Song> &out, const std::atomic<bool> *cance
 }
 
 bool NetEaseApi::playlistDetail(uint64_t id, std::vector<Song> &out, std::string &name,
-                                std::string *cover, const std::atomic<bool> *cancel) {
+                                std::string *cover, const std::atomic<bool> *cancel, Playlist *metadata,
+                                std::vector<uint64_t> *track_ids) {
     out.clear();
-    const std::string sid = std::to_string(id);
+    if (metadata) *metadata = {};
+    if (track_ids) track_ids->clear();
+    if (!id) return false;
+    const auto sid = std::to_string(id);
+    const char *limit = track_ids ? "50" : "1000";
 
-    auto extract = [&](const nlohmann::json &j) -> bool {
-        if (!j.contains("playlist") || !j["playlist"].is_object()) return false;
-        const auto &pl = j["playlist"];
-        if (name.empty()) name = jsonStr(pl, "name");
-        if (cover && cover->empty()) *cover = trimUrl(jsonStr(pl, "coverImgUrl"));
-        if (!pl.contains("tracks") || !pl["tracks"].is_array()) return false;
-        out.clear();
-        for (const auto &item : pl["tracks"]) appendSong(out, item);
-        return !out.empty();
+    const auto extract = [&](const nlohmann::json &response) {
+        if (cancelled(cancel)) return false;
+        const auto &data = tv::field(response, "data");
+        const auto &root = tv::field(response, "playlist");
+        const auto &playlist = root.is_object() ? root : tv::field(data, "playlist");
+        if (!playlist.is_object()) return false;
+        auto info = parsePlaylist(playlist);
+        const auto &tracks = tv::field(playlist, "tracks");
+        const auto &ids = tv::field(playlist, "trackIds");
+        if (!tracks.is_array() && !(track_ids && ids.is_array())) return false;
+        std::vector<uint64_t> ordered_ids;
+        if (track_ids && ids.is_array()) {
+            ordered_ids.reserve(ids.size());
+            for (const auto &item : ids) {
+                const auto track_id = jsonId(item, "id");
+                if (track_id) ordered_ids.push_back(track_id);
+            }
+        }
+
+        std::vector<Song> songs;
+        if (tracks.is_array()) for (const auto &item : tracks) appendSong(songs, item);
+        applyPrivileges(songs, tv::field(playlist, "privileges"));
+        applyPrivileges(songs, tv::field(data, "privileges"));
+        applyPrivileges(songs, tv::field(response, "privileges"));
+        if (track_ids) {
+            if (ordered_ids.empty()) for (const auto &song : songs) ordered_ids.push_back(song.id);
+            if (ordered_ids.size() < static_cast<std::size_t>(info.track_count)) return false;
+            info.track_count = static_cast<int>(std::min(ordered_ids.size(), static_cast<std::size_t>(INT_MAX)));
+            *track_ids = std::move(ordered_ids);
+        } else if (songs.empty() && (!tracks.empty() || info.track_count > 0)) {
+            return false;
+        }
+        out = std::move(songs);
+        if (name.empty()) name = info.name;
+        if (cover && cover->empty()) *cover = info.cover_url;
+        if (metadata) {
+            info.id = id;
+            *metadata = std::move(info);
+        }
+        return true;
     };
 
-    // playlist/tv/detail works both anonymously and logged-in.
-    if (extract(call("playlist/tv/detail", {{"id", sid}, {"n", "1000"}}, nullptr, cancel))) {
-        return true;
-    }
-    if (cancel && cancel->load()) return false;
+    if (extract(call("playlist/tv/detail", {{"id", sid}, {"n", limit}}, nullptr, cancel))) return true;
+    const nlohmann::json body = {{"id", sid}, {"n", limit}, {"s", "8"}};
+    if (track_ids && !cancelled(cancel) && extract(call("v3/playlist/detail", body, nullptr, cancel))) return true;
+    if (cancelled(cancel)) return false;
+    auto cached = body;
+    cached["cache_key"] = crypto::cacheKey({{"id", sid}, {"n", limit}, {"s", "8"}});
+    if (extract(call("playlist/v4/detail", cached, nullptr, cancel))) return true;
+    if (!track_ids && !cancelled(cancel)) return extract(call("v3/playlist/detail", body, nullptr, cancel));
+    if (!cancelled(cancel) && last_error_.empty()) last_error_ = "服务端未返回完整歌单曲目 ID";
+    return false;
+}
 
-    std::string cache_key = crypto::cacheKey({{"id", sid}, {"n", "1000"}, {"s", "8"}});
-    if (extract(call("playlist/v4/detail",
-                     {{"id", sid}, {"n", "1000"}, {"s", "8"}, {"cache_key", cache_key}},
-                     nullptr, cancel))) {
-        return true;
+bool NetEaseApi::songsByIds(const std::vector<uint64_t> &ids, std::vector<Song> &out,
+                            const std::atomic<bool> *cancel) {
+    out.clear();
+    std::vector<Song> songs;
+    constexpr std::size_t batch_size = 100;
+    for (std::size_t offset = 0; offset < ids.size();) {
+        if (cancelled(cancel)) return false;
+        const auto end = offset + std::min(batch_size, ids.size() - offset);
+        auto request_ids = nlohmann::json::array();
+        for (auto i = offset; i < end; ++i) if (ids[i]) request_ids.push_back({{"id", ids[i]}});
+        if (!request_ids.empty()) {
+            const auto response = call("v3/song/detail", {{"c", request_ids.dump()}}, nullptr, cancel);
+            const auto &items = tv::field(response, "songs");
+            if (cancelled(cancel) || jsonInt(response, "code") != 200 || !items.is_array()) return false;
+            std::vector<Song> batch;
+            for (const auto &item : items) appendSong(batch, item);
+            applyPrivileges(batch, tv::field(response, "privileges"));
+            std::unordered_map<uint64_t, const Song *> by_id;
+            for (const auto &song : batch) by_id.emplace(song.id, &song);
+            for (auto i = offset; i < end; ++i) {
+                const auto found = by_id.find(ids[i]);
+                if (found != by_id.end()) songs.push_back(*found->second);
+            }
+        }
+        offset = end;
     }
-    if (cancel && cancel->load()) return false;
+    if (cancelled(cancel)) return false;
+    out = std::move(songs);
+    return true;
+}
 
-    return extract(call("v3/playlist/detail", {{"id", sid}, {"n", "1000"}, {"s", "8"}}, nullptr, cancel));
+bool NetEaseApi::subscribePlaylist(uint64_t playlist_id, bool subscribe, const std::atomic<bool> *cancel) {
+    if (!playlist_id || !loggedIn()) return false;
+    const auto id = std::to_string(playlist_id);
+    const auto tv_response = call("multi/terminal/playlist/subscribe",
+        {{"id", id}, {"playlistId", id}, {"subscribe", subscribe ? "true" : "false"}}, nullptr, cancel);
+    if (jsonInt(tv_response, "code") == 200) return true;
+    if (cancel && cancel->load()) return false;
+    const auto response = call(subscribe ? "playlist/subscribe" : "playlist/unsubscribe",
+                               {{"id", id}}, nullptr, cancel);
+    return jsonInt(response, "code") == 200;
+}
+
+bool NetEaseApi::createPlaylist(const std::string &name, Playlist &out, const std::atomic<bool> *cancel) {
+    out = {};
+    const auto clean = tv::trimKeyword(name);
+    if (clean.empty() || !loggedIn()) return false;
+    const auto response = call("playlist/create", {{"name", clean}}, nullptr, cancel);
+    if (jsonInt(response, "code") != 200) return false;
+    const auto &data = tv::field(response, "data");
+    out = parsePlaylist(tv::field(response, "playlist"));
+    if (!out.id) out = parsePlaylist(tv::field(data, "playlist"));
+    if (!out.id) out = parsePlaylist(data);
+    if (!out.id) out.id = jsonId(response, "id");
+    if (!out.id) out.id = jsonId(response, "playlistId");
+    if (out.name.empty()) out.name = clean;
+    if (!out.creator_id) out.creator_id = uid_;
+    return out.id != 0;
+}
+
+bool NetEaseApi::manipulatePlaylistTracks(uint64_t playlist_id, uint64_t song_id, bool add,
+                                         const std::atomic<bool> *cancel) {
+    if (!playlist_id || !song_id || !loggedIn()) return false;
+    const auto response = call("v1/playlist/manipulate/tracks", {{"pid", std::to_string(playlist_id)},
+        {"trackIds", "[" + std::to_string(song_id) + "]"}, {"op", add ? "add" : "del"}}, nullptr, cancel);
+    const auto &result = tv::field(response, "body");
+    const auto code = jsonInt(result, "code", jsonInt(response, "code"));
+    return code == 200;
+}
+
+bool NetEaseApi::dislikeSong(uint64_t song_id, const std::atomic<bool> *cancel) {
+    if (!song_id || !loggedIn()) return false;
+    const auto id = std::to_string(song_id);
+    return jsonInt(call("music/dislike/change", {{"songId", id}, {"dislike", "true"}}, nullptr, cancel), "code") == 200;
 }
 
 bool NetEaseApi::radioPrograms(uint64_t radio_id, std::vector<Song> &out,
                                const std::atomic<bool> *cancel) {
+    bool more = false;
+    return radioPrograms(radio_id, 50, 0, out, more, cancel) && !out.empty();
+}
+
+bool NetEaseApi::radioPrograms(uint64_t radio_id, int limit, int offset, std::vector<Song> &out, bool &more,
+                               const std::atomic<bool> *cancel, int *next_offset) {
     out.clear();
+    more = false;
+    if (!radio_id) return false;
+    limit = std::clamp(limit, 1, 100);
+    offset = std::max(0, offset);
     auto j = call("v6/dj/program/byradio",
                   {{"radioId", std::to_string(radio_id)},
-                   {"limit", "50"},
-                   {"offset", "0"},
+                   {"limit", std::to_string(limit)},
+                   {"offset", std::to_string(offset)},
                    {"asc", "false"}},
                   nullptr, cancel);
     const nlohmann::json *programs = nullptr;
@@ -863,7 +1066,7 @@ bool NetEaseApi::radioPrograms(uint64_t radio_id, std::vector<Song> &out,
     } else if (j.contains("programs") && j["programs"].is_array()) {
         programs = &j["programs"];
     }
-    if (!programs) return false;
+    if (!programs || cancelled(cancel) || jsonInt(j, "code", 200) != 200) return false;
     for (const auto &prog : *programs) {
         if (!prog.is_object() || !prog.contains("mainSong") || !prog["mainSong"].is_object()) continue;
         Song s = parseSong(prog["mainSong"]);
@@ -874,23 +1077,59 @@ bool NetEaseApi::radioPrograms(uint64_t radio_id, std::vector<Song> &out,
         }
         if (s.id != 0) out.push_back(std::move(s));
     }
-    return !out.empty();
+    const auto &data = tv::field(j, "data");
+    const auto &wrapper = programs == &tv::field(data, "programs") ? data : j;
+    if (next_offset) *next_offset = tv::nextPageOffset(offset, programs->size());
+    more = !programs->empty() && pageHasMore(j, wrapper, programs->size(), limit, offset);
+    return true;
 }
 
 bool NetEaseApi::privateFm(std::vector<Song> &out, const std::atomic<bool> *cancel) {
     out.clear();
-    std::set<uint64_t> seen;
-    for (int round = 0; round < 4 && out.size() < 12; ++round) {
-        if (cancel && *cancel) return false;
-        const auto response = call("v1/radio/get", {{"trialMode", "0"}}, nullptr, cancel);
-        if (jsonInt(response, "code") != 200 || !response.contains("data") || !response["data"].is_array()) break;
-        for (const auto &item : response["data"]) {
-            auto song = parseSong(item);
-            if (song.id && seen.insert(song.id).second) out.push_back(std::move(song));
-            if (out.size() == 12) break;
+    const auto append = [&](const nlohmann::json &response) {
+        if (jsonInt(response, "code") != 200) return false;
+        const auto &data = tv::field(response, "data");
+        for (const auto *wrapper : {&data, &response}) {
+            for (const auto *items : {wrapper, &tv::field(*wrapper, "songs"), &tv::field(*wrapper, "songList"),
+                                      &tv::field(*wrapper, "list"), &tv::field(*wrapper, "resources")}) {
+                if (!items->is_array()) continue;
+                std::vector<Song> batch;
+                for (const auto &item : *items) {
+                    const auto &song = tv::field(item, "song");
+                    const auto &simple = tv::field(item, "simpleSongData");
+                    appendSong(batch, song.is_object() ? song : simple.is_object() ? simple : item);
+                }
+                if (!batch.empty()) {
+                    tv::appendUniqueById(out, batch, 12);
+                    return true;
+                }
+            }
         }
+        return false;
+    };
+    const nlohmann::json body = {{"trialMode", "0"}};
+    bool use_zone = true;
+    for (int round = 0; round < 4 && out.size() < 12; ++round) {
+        if (cancel && cancel->load()) return false;
+        if (use_zone && append(call("zone/fm/get", body, nullptr, cancel))) continue;
+        use_zone = false;
+        if (cancel && cancel->load()) return false;
+        if (!append(call("v1/radio/get", body, nullptr, cancel))) break;
     }
-    return !out.empty();
+    return !out.empty() && !(cancel && cancel->load());
+}
+
+bool NetEaseApi::fmTrash(uint64_t song_id, const std::atomic<bool> *cancel) {
+    if (!song_id || !loggedIn()) return false;
+    const auto id = std::to_string(song_id);
+    if (jsonInt(call("zone/fm/trash/add", {{"songId", id}}, nullptr, cancel), "code") == 200) return true;
+    if (cancel && cancel->load()) return false;
+    return jsonInt(call("radio/trash/add", {{"songId", id}, {"alg", "RT"}, {"time", "0"}}, nullptr, cancel), "code") == 200;
+}
+
+bool NetEaseApi::fmSkip(uint64_t song_id, const std::atomic<bool> *cancel) {
+    if (!song_id || !loggedIn()) return false;
+    return jsonInt(call("zone/fm/skip", {{"songId", std::to_string(song_id)}}, nullptr, cancel), "code") == 200;
 }
 
 std::vector<std::string> NetEaseApi::playlistPreview(uint64_t id, const std::atomic<bool> *cancel) {
@@ -910,14 +1149,17 @@ std::vector<std::string> NetEaseApi::playlistPreview(uint64_t id, const std::ato
 
 bool NetEaseApi::songUrl(uint64_t id, int br, std::string &url, std::string &error,
                          const std::atomic<bool> *cancel) {
-    const char *level = br >= 1999000 ? "hires"
-                        : br >= 999000 ? "lossless"
-                        : br >= 320000 ? "exhigh"
-                        : br >= 192000 ? "higher"
-                                       : "standard";
-    const char *encode = br >= 999000 ? "flac" : "mp3";
+    if (br >= 0 && br < tv::audio_quality_count)
+        return songUrl(id, static_cast<tv::AudioQuality>(br), url, error, cancel);
+    const auto quality = br >= 1999000 ? tv::AudioQuality::Hires
+                       : br >= 999000 ? tv::AudioQuality::Lossless
+                       : br >= 320000 ? tv::AudioQuality::Exhigh
+                       : br >= 192000 ? tv::AudioQuality::Higher : tv::AudioQuality::Standard;
+    return songUrl(id, quality, url, error, cancel);
 
-    auto tryIds = [&](const std::string &ids_str, int &fee_out, int &code_out) -> bool {
+}
+
+/*
         auto j = call("song/enhance/player/url/v1", nlohmann::json(),
                       {{"ids", ids_str},
                        {"level", level},
@@ -963,6 +1205,202 @@ bool NetEaseApi::songUrl(uint64_t id, int br, std::string &url, std::string &err
     return false;
 }
 
+*/
+
+bool NetEaseApi::songUrl(uint64_t id, tv::AudioQuality quality, std::string &url, std::string &error,
+                         const std::atomic<bool> *cancel, int *actual_quality_index) {
+    url.clear();
+    error.clear();
+    if (actual_quality_index) *actual_quality_index = -1;
+    const int requested = static_cast<int>(quality);
+    if (!id || requested < 0 || requested >= tv::audio_quality_count) {
+        error = "歌曲 ID 或音质无效";
+        return false;
+    }
+    const auto sid = std::to_string(id);
+    const auto ids = "[" + sid + "]";
+    const int exhigh = static_cast<int>(tv::AudioQuality::Exhigh);
+    bool no_copyright = false;
+    bool restricted = false;
+    const auto extract = [&](const nlohmann::json &response, int attempted, bool legacy) {
+        if (cancelled(cancel)) return false;
+        const auto outer_code = jsonInt(response, "code", 200);
+        restricted |= outer_code == 301 || outer_code == 401 || outer_code == 403 || outer_code == -110;
+        if (outer_code != 200) return false;
+        const auto &data = tv::field(response, "data");
+        if (!data.is_array() || data.empty()) return false;
+        const auto &item = data.front();
+        const auto returned_id = jsonId(item, "id");
+        if (returned_id && returned_id != id) return false;
+        const auto code = jsonInt(item, "code");
+        const bool trial = tv::field(item, "freeTrialInfo").is_object();
+        const bool copyright_restricted = hasCopyrightRestriction(item);
+        no_copyright |= copyright_restricted;
+        restricted |= trial || jsonInt(item, "fee") != 0 || code == 404 || code == 403 || code == -110;
+        if (code != 200 || trial || copyright_restricted) return false;
+        auto candidate = jsonStr(item, "url");
+        if (candidate.empty()) return false;
+        const auto level = jsonStr(item, "level");
+        const auto bitrate = jsonInt(item, "br");
+        int actual = -1;
+        for (int i = 0; i < tv::audio_quality_count; ++i) {
+            if (level == tv::audio_qualities[i].level) { actual = i; break; }
+        }
+        if (actual < 0 && bitrate > 0 && (legacy || bitrate <= 320000)) {
+            actual = bitrate >= 1999000 ? 4 : bitrate >= 999000 ? 3 : bitrate >= 320000 ? 2 : bitrate >= 192000 ? 1 : 0;
+        }
+        url = std::move(candidate);
+        if (actual_quality_index) *actual_quality_index = actual;
+        if (actual >= 0 && actual != requested)
+            error = std::string(actual < requested ? "已回退至" : "当前音质：") + tv::audio_qualities[actual].label;
+        if (actual < 0) {
+            error = attempted != requested || legacy ? "已回退播放，服务端未返回实际音质"
+                                                     : "服务端未返回实际音质";
+        }
+        return true;
+    };
+    const auto tryLevel = [&](int index, const std::string &encoded_ids) {
+        if (cancelled(cancel)) return false;
+        nlohmann::json query = {{"ids", encoded_ids}, {"level", tv::audio_qualities[index].level},
+            {"encodeType", index > exhigh ? "flac" : "mp3"}, {"trialMode", "0"}};
+        if (index == static_cast<int>(tv::AudioQuality::Sky)) query["immerseType"] = "c51";
+        return extract(call("song/enhance/player/url/v1", nullptr, query, cancel), index, false);
+    };
+    if (tryLevel(requested, ids)) return true;
+    if (requested > exhigh && tryLevel(exhigh, ids)) return true;
+    const int fallback = std::min(requested, exhigh);
+    if (!cancelled(cancel) && extract(call("song/enhance/player/url",
+            {{"ids", ids}, {"br", std::to_string(tv::audio_qualities[fallback].legacy_bitrate)},
+             {"trialMode", "0"}}, nullptr, cancel), fallback, true)) return true;
+    if (!restricted && !cancelled(cancel)) {
+        const auto entries = nlohmann::json::array({{{"id", id}, {"v", 0}}});
+        if (tryLevel(requested, entries.dump()) ||
+            tryLevel(requested, nlohmann::json::array({sid + "_0"}).dump())) return true;
+    }
+    if (cancelled(cancel)) error = "请求已取消";
+    else if (no_copyright) error = "该歌曲暂无版权";
+    else if (restricted) error = loggedIn() ? "该歌曲暂无版权或需要 VIP" : "该歌曲需要登录或 VIP 才能播放";
+    else error = last_error_.empty() ? "获取播放地址失败" : last_error_;
+    return false;
+}
+
+bool NetEaseApi::songChorus(uint64_t song_id, int &start_ms, int &end_ms, const std::atomic<bool> *cancel) {
+    start_ms = end_ms = -1;
+    if (!song_id) return false;
+    const auto response = call("song/chorus", {{"id", std::to_string(song_id)}}, nullptr, cancel);
+    if (cancelled(cancel) || jsonInt(response, "code", 200) != 200) return false;
+    const auto &data = tv::field(response, "data");
+    const auto &nested = tv::field(data, "chorus");
+    const auto &chorus = nested.is_array() ? nested : tv::field(response, "chorus");
+    if (!chorus.is_array() || chorus.empty()) return false;
+    const auto start = jsonInt(chorus.front(), "startTime", -1);
+    const auto end = jsonInt(chorus.front(), "endTime", -1);
+    if (start < 0 || end <= start || end > INT_MAX) return false;
+    start_ms = static_cast<int>(start);
+    end_ms = static_cast<int>(end);
+    return true;
+}
+
+bool NetEaseApi::scrobble(uint64_t song_id, uint64_t source_id, int played_seconds, const std::atomic<bool> *cancel) {
+    if (!loggedIn() || !song_id || played_seconds <= 0) return false;
+    const nlohmann::json event = {{"action", "play"}, {"json", {{"id", song_id},
+        {"sourceId", source_id}, {"time", played_seconds}, {"download", 0}, {"type", "song"}}}};
+    const auto response = call("feedback/weblog", {{"logs", nlohmann::json::array({event}).dump()}}, nullptr, cancel);
+    return !cancelled(cancel) && jsonInt(response, "code") == 200;
+}
+
+bool NetEaseApi::vipInfo(std::string &summary, const std::atomic<bool> *cancel) {
+    summary.clear();
+    if (!loggedIn()) {
+        last_error_ = "登录后可查看 VIP 权益";
+        return false;
+    }
+    const auto response = call("music-vip-membership/user/vip/info", nullptr, nullptr, cancel);
+    if (cancelled(cancel) || jsonInt(response, "code") != 200) return false;
+    const auto &data = tv::field(response, "data");
+    const auto &profile = data.is_object() ? data : response;
+    const auto &red = tv::field(profile, "redVipLevel");
+    const auto &music = tv::field(profile, "musicPackage");
+    const auto &associator = tv::field(profile, "associator");
+    const auto expiry = [](const nlohmann::json &item) {
+        return jsonInt(item, "expireTime", jsonInt(item, "expireAt", jsonInt(item, "endTime")));
+    };
+    const auto level = jsonInt(profile, "vipLevel", jsonInt(red, "vipLevel", jsonInt(red, "level",
+        jsonInt(associator, "vipLevel", jsonInt(associator, "level", jsonInt(profile, "vipType"))))));
+    auto end = std::max({expiry(profile), expiry(red), expiry(music), expiry(associator)});
+    const auto name = jsonStr(profile, "vipName");
+    const auto type = jsonInt(profile, "vipType");
+    const bool active = jsonBool(profile, "isVip") || jsonInt(associator, "vipCode") > 0 ||
+                        jsonInt(music, "vipCode") > 0;
+    if (end > 100000000000LL) end /= 1000;
+    if (!active && level <= 0 && type <= 0 && end <= 0 && name.empty()) {
+        if (tv::field(profile, "vipType").is_null() && tv::field(profile, "isVip").is_null() &&
+            !music.is_object() && !red.is_object() && !associator.is_object() &&
+            tv::field(profile, "vipLevel").is_null()) {
+            last_error_ = "VIP 权益响应格式异常";
+            return false;
+        }
+        summary = "未开通 VIP";
+        return true;
+    }
+    summary = name.empty() ? "VIP" : name;
+    if (level > 0) summary += " Lv." + std::to_string(level);
+    const auto expires_at = static_cast<std::time_t>(end);
+    if (end > 0 && static_cast<long long>(expires_at) == end) {
+        std::tm local{};
+#ifdef _WIN32
+        const bool date_valid = ::localtime_s(&local, &expires_at) == 0;
+#else
+        const bool date_valid = ::localtime_r(&expires_at, &local) != nullptr;
+#endif
+        char date[16];
+        if (date_valid && std::strftime(date, sizeof(date), "%Y-%m-%d", &local))
+            summary += std::string(expires_at <= std::time(nullptr) ? " · 已于 " : " · 到期 ") + date;
+    }
+    return true;
+}
+
+bool NetEaseApi::cloudSongs(int limit, int offset, std::vector<Song> &out, bool &more,
+                            const std::atomic<bool> *cancel, int *next_offset) {
+    out.clear();
+    more = false;
+    if (!loggedIn()) {
+        last_error_ = "登录后可查看音乐云盘";
+        return false;
+    }
+    limit = std::clamp(limit, 1, 100);
+    offset = std::max(0, offset);
+    const auto response = call("v1/cloud/get", {{"limit", std::to_string(limit)},
+                               {"offset", std::to_string(offset)}}, nullptr, cancel);
+    if (cancelled(cancel)) return false;
+    const auto code = jsonInt(response, "code");
+    if (code != 200) {
+        if (code == 301) last_error_ = "音乐云盘需要重新登录或当前客户端无权访问";
+        else if (last_error_.empty()) last_error_ = "音乐云盘暂不可用（code " + std::to_string(code) + "）";
+        return false;
+    }
+    const auto &data = tv::field(response, "data");
+    const auto &items = data.is_array() ? data : tv::field(data, "songs");
+    if (!items.is_array()) {
+        last_error_ = "音乐云盘列表格式异常";
+        return false;
+    }
+    for (const auto &item : items) {
+        auto song = parseSong(tv::field(item, "simpleSong"));
+        if (const auto cloud_id = jsonId(item, "songId")) song.id = cloud_id;
+        if (!song.id) continue;
+        if (song.name.empty()) song.name = jsonStr(item, "songName");
+        if (song.name.empty()) song.name = jsonStr(item, "fileName");
+        if (song.artist.empty()) song.artist = jsonStr(item, "artist");
+        if (song.album.empty()) song.album = jsonStr(item, "album");
+        applyPrivilege(song, tv::field(item, "privilege"));
+        out.push_back(std::move(song));
+    }
+    if (next_offset) *next_offset = tv::nextPageOffset(offset, items.size());
+    more = !items.empty() && pageHasMore(response, data, items.size(), limit, offset);
+    return true;
+}
+
 bool NetEaseApi::lyricFull(uint64_t id, std::string &lrc, std::string &translated,
                            std::string &roman, bool &instrumental,
                            const std::atomic<bool> *cancel) {
@@ -1003,17 +1441,44 @@ bool NetEaseApi::lyricFull(uint64_t id, std::string &lrc, std::string &translate
     return extract(j);
 }
 
-bool NetEaseApi::defaultSearchKeyword(std::string &label, std::string &keyword, const std::atomic<bool> *cancel) {
+bool NetEaseApi::defaultSearchKeyword(std::string &label, const std::atomic<bool> *cancel) {
     label.clear();
-    keyword.clear();
-    auto j = call("search/defaultkeyword/get", {{"type", "1"}}, nullptr, cancel);
-    if (j.contains("data") && j["data"].is_object()) {
-        label = jsonStr(j["data"], "showKeyword");
-        keyword = jsonStr(j["data"], "realkeyword");
-        if (label.empty()) label = keyword;
-        if (keyword.empty()) keyword = label;
-    }
+    const auto j = call("search/defaultkeyword/get", {{"type", "1"}}, nullptr, cancel);
+    const auto &data = tv::field(j, "data");
+    label = jsonStr(data, "showKeyword");
+    if (label.empty()) label = jsonStr(data, "realkeyword");
     return !label.empty();
+}
+
+bool NetEaseApi::searchHotChart(std::vector<std::string> &out, const std::atomic<bool> *cancel) {
+    out.clear();
+    for (const std::string path : {"tv/search/chart/detail", "search/hot/detail", "v1/search/hot/detail", "search/hot"}) {
+        if (cancelled(cancel)) return false;
+        nlohmann::json body;
+        if (path == "search/hot") body = {{"type", 1111}};
+        const auto response = call(path, body, nullptr, cancel);
+        if (cancelled(cancel)) return false;
+        if (jsonInt(response, "code") != 200) continue;
+        tv::appendSearchKeywords(response, out, tv::search_hot_limit);
+        if (out.size() >= tv::search_hot_minimum) break;
+    }
+    if (!out.empty()) last_error_.clear();
+    return !out.empty();
+}
+
+bool NetEaseApi::searchSuggest(const std::string &keyword, std::vector<std::string> &out,
+                               const std::atomic<bool> *cancel) {
+    out.clear();
+    const auto clean = tv::trimKeyword(keyword);
+    if (clean.empty()) return false;
+    const auto tv_response = call("search/suggest/keyword/get", {{"keyword", clean}, {"limit", "6"}}, nullptr, cancel);
+    if (jsonInt(tv_response, "code") == 200) out = tv::parseSearchKeywords(tv_response, 6, clean);
+    if (!out.empty()) return true;
+    if (cancel && cancel->load()) return false;
+    const auto response = call("search/suggest", {{"s", clean}, {"type", "mobile"}}, nullptr, cancel);
+    if (jsonInt(response, "code") != 200) return false;
+    out = tv::parseSearchKeywords(response, 6, clean);
+    return !out.empty();
 }
 
 bool NetEaseApi::searchSongs(const std::string &keyword, int limit, int offset,
@@ -1168,16 +1633,7 @@ bool NetEaseApi::artistHotSongs(uint64_t artist_id, std::vector<Song> &out, std:
     auto top = call("artist/top/song", {{"id", std::to_string(artist_id)}, {"limit", "50"}}, nullptr, cancel);
     if (top.contains("songs") && top["songs"].is_array()) {
         for (const auto &item : top["songs"]) appendSong(out, item);
-        if (!out.empty()) {
-            auto det = call("tv-artist-page/artistdetail", {{"artistId", std::to_string(artist_id)}}, nullptr, cancel);
-            if (det.contains("data") && det["data"].is_object() &&
-                det["data"].contains("artistDetail") && det["data"]["artistDetail"].is_object()) {
-                name = jsonStr(det["data"]["artistDetail"], "name");
-                if (cover) *cover = trimUrl(jsonStr(det["data"]["artistDetail"], "cover"));
-            }
-            if (cover && cover->empty()) *cover = out.front().cover_url;
-            return true;
-        }
+        if (!out.empty()) return true;
     }
     if (cancel && cancel->load()) return false;
 
@@ -1193,7 +1649,82 @@ bool NetEaseApi::artistHotSongs(uint64_t artist_id, std::vector<Song> &out, std:
     return !out.empty();
 }
 
+bool NetEaseApi::artistDetail(uint64_t artist_id, std::string &brief, int &song_count, int &album_count,
+                              const std::atomic<bool> *cancel, std::string *name, std::string *cover) {
+    brief.clear();
+    song_count = album_count = -1;
+    if (!artist_id) return false;
+    const auto extract = [&](const nlohmann::json &response) {
+        if (jsonInt(response, "code") != 200) return false;
+        const auto &data = tv::field(response, "data");
+        for (const auto *artist : {&tv::field(data, "artistDetail"), &tv::field(data, "artist"),
+                                   &tv::field(response, "artist"), &data}) {
+            if (!artist->is_object()) continue;
+            const auto artist_name = jsonStr(*artist, "name", "");
+            const auto songs = jsonInt(*artist, "musicSize", jsonInt(*artist, "songCount", -1));
+            const auto albums = jsonInt(*artist, "albumSize", jsonInt(*artist, "albumCount", -1));
+            auto description = jsonStr(*artist, "briefDesc");
+            if (description.empty()) description = jsonStr(*artist, "description");
+            if (description.empty()) description = jsonStr(*artist, "brief");
+            if (artist_name.empty() && description.empty() && songs < 0 && albums < 0) continue;
+            if (name && !artist_name.empty()) *name = artist_name;
+            if (cover) {
+                auto url = trimUrl(jsonStr(*artist, "cover"));
+                if (url.empty()) url = trimUrl(jsonStr(*artist, "picUrl"));
+                if (!url.empty()) *cover = std::move(url);
+            }
+            if (!description.empty()) brief = std::move(description);
+            if (songs >= 0) song_count = static_cast<int>(std::min(songs, 1LL * INT_MAX));
+            if (albums >= 0) album_count = static_cast<int>(std::min(albums, 1LL * INT_MAX));
+            return true;
+        }
+        return false;
+    };
+    const auto id = std::to_string(artist_id);
+    const bool tv_ok = extract(call("tv-artist-page/artistdetail", {{"artistId", id}}, nullptr, cancel));
+    if (tv_ok && !brief.empty() && song_count >= 0 && album_count >= 0) return true;
+    if (cancel && cancel->load()) return false;
+    return extract(call("artist/detail", {{"id", id}}, nullptr, cancel)) || tv_ok;
+}
+
+bool NetEaseApi::artistAlbums(uint64_t artist_id, int limit, ArtistAlbumPage &page,
+                              std::vector<Playlist> &out, const std::atomic<bool> *cancel) {
+    out.clear();
+    if (!artist_id || cancelled(cancel)) return false;
+    limit = std::clamp(limit, 1, 100);
+    const auto id = std::to_string(artist_id);
+    if (!page.use_offset) {
+        const auto request = tv::artistAlbumRequest(id, limit, page);
+        auto response = call("tv-artist-page/albumlist", nullptr, {{"request", request.dump()}}, cancel);
+        auto next = page;
+        std::vector<Playlist> albums;
+        if (!cancelled(cancel) && tv::parseArtistAlbumPage(response, limit, next, albums) &&
+            (!next.more || (!next.cursor.empty() && next.cursor != page.cursor))) {
+            page = std::move(next);
+            out = std::move(albums);
+            return true;
+        }
+        // Keep a started TV list on its own cursor and ordering when a later request fails.
+        if (!page.cursor.empty() || cancelled(cancel)) return false;
+    }
+
+    auto response = call("artist/albums/" + id,
+                         {{"limit", limit}, {"offset", page.offset}, {"total", true}}, nullptr, cancel);
+    auto next = page;
+    next.use_offset = true;
+    if (cancelled(cancel) || !tv::parseArtistAlbumPage(response, limit, next, out)) return false;
+    page = std::move(next);
+    return true;
+}
+
 bool NetEaseApi::followedArtists(std::vector<Artist> &out, std::string &error,
+                                 const std::atomic<bool> *cancel) {
+    std::string cursor;
+    bool more = false;
+    return followedArtists(out, cursor, more, error, cancel);
+}
+
+bool NetEaseApi::followedArtists(std::vector<Artist> &out, std::string &cursor, bool &more, std::string &error,
                                  const std::atomic<bool> *cancel) {
     out.clear();
     error.clear();
@@ -1223,16 +1754,39 @@ bool NetEaseApi::followedArtists(std::vector<Artist> &out, std::string &error,
         }
         return arr.empty() || !out.empty();
     };
+    more = false;
+    const auto previous = cursor;
+    const nlohmann::json page = {{"cursor", previous}, {"more", true}, {"size", 50}, {"total", 0}};
     const auto mixed = call("user/follow/users/mixed/get/v2", nlohmann::json(),
-        {{"page", R"({"cursor":"","more":true,"size":50,"total":0})"}, {"scene", "1"}, {"sortType", "0"}}, cancel);
+        {{"page", page.dump()}, {"scene", "1"}, {"sortType", "0"}}, cancel);
     if (jsonInt(mixed, "code", -1) == 200 && mixed.contains("data") && mixed["data"].is_object()) {
         const auto &data = mixed["data"];
         for (const char *key : {"records", "artists", "list"}) {
             const auto arr = data.find(key);
-            if (arr != data.end() && arr->is_array() && parse(*arr, std::string_view(key) == "records")) return true;
+            if (arr == data.end() || !arr->is_array()) continue;
+            const auto &paging = tv::field(data, "page");
+            const auto &metadata = paging.is_object() ? paging : data;
+            auto next = jsonStr(metadata, "nextCursor");
+            if (next.empty()) next = jsonStr(metadata, "cursor");
+            if (next.empty()) {
+                const auto id = jsonId(metadata, "cursor");
+                if (id) next = std::to_string(id);
+            }
+            more = !arr->empty() && !next.empty() && next != previous &&
+                   jsonBool(metadata, "more",
+                       jsonBool(metadata, "hasMore", jsonBool(data, "more", jsonBool(data, "hasMore", true))));
+            if (parse(*arr, std::string_view(key) == "records") || more) {
+                cursor = std::move(next);
+                return true;
+            }
         }
     }
     if (cancel && cancel->load()) return false;
+    if (!previous.empty()) {
+        error = "关注歌手下一页暂不可用";
+        return false;
+    }
+    more = false;
     const auto classic = call("artist/sublist", {{"limit", "100"}, {"offset", "0"}}, nullptr, cancel);
     const auto code = jsonInt(classic, "code", -1);
     if (code == 200 && classic.contains("data") && classic["data"].is_array() && parse(classic["data"], false))
@@ -1245,13 +1799,22 @@ bool NetEaseApi::followedArtists(std::vector<Artist> &out, std::string &error,
 
 bool NetEaseApi::collectedAlbums(std::vector<Playlist> &out, std::string &error,
                                  const std::atomic<bool> *cancel) {
+    bool more = false;
+    return collectedAlbums(100, 0, out, more, error, cancel);
+}
+
+bool NetEaseApi::collectedAlbums(int limit, int offset, std::vector<Playlist> &out, bool &more,
+                                  std::string &error, const std::atomic<bool> *cancel, int *next_offset) {
+    more = false;
     out.clear();
     error.clear();
     if (!loggedIn()) {
         error = "登录后可查看收藏的专辑";
         return false;
     }
-    auto j = call("album/sublist", nlohmann::json(), {{"limit", "100"}, {"offset", "0"}}, cancel);
+    limit = std::clamp(limit, 1, 100);
+    offset = std::max(0, offset);
+    auto j = call("album/sublist", nlohmann::json(), {{"limit", std::to_string(limit)}, {"offset", std::to_string(offset)}}, cancel);
     int code = static_cast<int>(jsonInt(j, "code", -1));
     if (code != 200) {
         error = "收藏专辑暂不可用（code " + std::to_string(code) + "）";
@@ -1260,19 +1823,31 @@ bool NetEaseApi::collectedAlbums(std::vector<Playlist> &out, std::string &error,
     const nlohmann::json *arr = nullptr;
     if (j.contains("data") && j["data"].is_array()) arr = &j["data"];
     else if (j.contains("albums") && j["albums"].is_array()) arr = &j["albums"];
-    if (arr) parsePlaylistArray(*arr, out, true);
+    if (cancelled(cancel) || !arr) return false;
+    parsePlaylistArray(*arr, out, true);
+    if (next_offset) *next_offset = tv::nextPageOffset(offset, arr->size());
+    more = !arr->empty() && pageHasMore(j, j, arr->size(), limit, offset);
     return true;
 }
 
 bool NetEaseApi::subscribedVoices(std::vector<Playlist> &out, std::string &error,
                                   const std::atomic<bool> *cancel) {
+    bool more = false;
+    return subscribedVoices(100, 0, out, more, error, cancel);
+}
+
+bool NetEaseApi::subscribedVoices(int limit, int offset, std::vector<Playlist> &out, bool &more,
+                                  std::string &error, const std::atomic<bool> *cancel, int *next_offset) {
+    more = false;
     out.clear();
     error.clear();
     if (!loggedIn()) {
         error = "登录后可查看收藏的播单";
         return false;
     }
-    auto j = call("social/my/subscribed/voicelist/v1", {{"limit", "100"}}, nullptr, cancel);
+    limit = std::clamp(limit, 1, 100);
+    offset = std::max(0, offset);
+    auto j = call("social/my/subscribed/voicelist/v1", {{"limit", std::to_string(limit)}, {"offset", std::to_string(offset)}}, nullptr, cancel);
     int code = static_cast<int>(jsonInt(j, "code", -1));
     if (code != 200) {
         error = "收藏播单暂不可用（code " + std::to_string(code) + "）";
@@ -1289,7 +1864,10 @@ bool NetEaseApi::subscribedVoices(std::vector<Playlist> &out, std::string &error
             }
         }
     }
-    if (arr) parsePlaylistArray(*arr, out, true);
+    if (cancelled(cancel) || !arr) return false;
+    parsePlaylistArray(*arr, out, true);
+    if (next_offset) *next_offset = tv::nextPageOffset(offset, arr->size());
+    more = !arr->empty() && pageHasMore(j, tv::field(j, "data"), arr->size(), limit, offset);
     return true;
 }
 

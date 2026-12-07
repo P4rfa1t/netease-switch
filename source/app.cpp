@@ -1,4 +1,6 @@
 #include "app.hpp"
+#include "app_logic.hpp"
+#include "mp3_verify.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +15,6 @@
 namespace ntv {
 namespace {
 
-constexpr std::array<int, 5> bitrates{128000, 192000, 320000, 999000, 1999000};
 constexpr size_t cover_queue_limit = 64;
 constexpr size_t cover_ready_limit = 16;
 constexpr size_t cover_byte_limit = 32 * 1024 * 1024;
@@ -29,7 +30,12 @@ bool backgroundTask(ApiTaskKind kind) {
     case ApiTaskKind::HomeBlocksMore:
     case ApiTaskKind::MineData:
     case ApiTaskKind::MinePreview:
-    case ApiTaskKind::SearchDefault: return true;
+    case ApiTaskKind::SearchDefault:
+    case ApiTaskKind::SearchHotChart:
+    case ApiTaskKind::SearchSuggest:
+    case ApiTaskKind::SongChorus:
+    case ApiTaskKind::VipInfo:
+    case ApiTaskKind::ArtistAlbums: return true;
     default: return false;
     }
 }
@@ -48,10 +54,15 @@ bool browseTask(ApiTaskKind kind) {
     case ApiTaskKind::OpenDaily:
     case ApiTaskKind::OpenAlbum:
     case ApiTaskKind::OpenArtist:
+    case ApiTaskKind::LoadPlaylistSongs:
+    case ApiTaskKind::LoadRadioPrograms:
+    case ApiTaskKind::OpenCloudSongs:
+    case ApiTaskKind::LoadCloudSongs:
     case ApiTaskKind::OpenRadio:
     case ApiTaskKind::OpenFm:
     case ApiTaskKind::OpenRecent:
-    case ApiTaskKind::SearchQuery: return true;
+    case ApiTaskKind::SearchQuery:
+    case ApiTaskKind::ResolveSongArtists: return true;
     default: return false;
     }
 }
@@ -65,6 +76,7 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         if (result.ok) result.bool_val = api.likedSongIds(result.ids, cancel);
         break;
     case Kind::Logout:
+        notifyBackgroundSessionDirty();
         api.logoutRemote(cancel);
         result.ok = true;
         break;
@@ -99,6 +111,7 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         api.mineBanners(result.banners, cancel);
         api.profileBackground(result.background, cancel);
         result.bool_val = api.recentSongs(result.recent, cancel);
+        result.daily_date = localCalendarDate();
         api.dailySongs(result.daily, cancel);
         break;
     case Kind::MinePreview:
@@ -108,14 +121,39 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         break;
     case Kind::MineCreated: result.ok = api.createdPlaylists(result.playlists, cancel); break;
     case Kind::MineCollected: result.ok = api.collectedPlaylists(result.playlists, cancel); break;
-    case Kind::MineArtists: result.ok = api.followedArtists(result.artists, result.error, cancel); break;
-    case Kind::MineAlbums: result.ok = api.collectedAlbums(result.playlists, result.error, cancel); break;
-    case Kind::MineVoices: result.ok = api.subscribedVoices(result.playlists, result.error, cancel); break;
-    case Kind::OpenPlaylist:
-        result.ok = api.playlistDetail(task.target_id, result.songs, result.text, &result.text2, cancel);
-        result.text3 = "歌单详情";
+    case Kind::MineArtists:
+        result.cursor = task.cursor;
+        result.ok = api.followedArtists(result.artists, result.cursor, result.more, result.error, cancel);
         break;
+    case Kind::MineAlbums:
+        result.ok = api.collectedAlbums(browse_page_size, task.int_arg, result.playlists, result.more,
+                                         result.error, cancel, &result.int_val2);
+        break;
+    case Kind::MineVoices:
+        result.ok = api.subscribedVoices(browse_page_size, task.int_arg, result.playlists, result.more,
+                                           result.error, cancel, &result.int_val2);
+        break;
+    case Kind::OpenPlaylist: {
+        result.ok = api.playlistDetail(task.target_id, result.songs, result.text, &result.text2, cancel,
+                                       &result.playlist, &result.track_ids);
+        result.text3 = "歌单详情";
+        if (!result.ok) break;
+        // Continue from the ordered prefix. Detail responses can omit track records.
+        std::size_t prefix = 0;
+        while (prefix < result.songs.size() && prefix < result.track_ids.size() &&
+               result.songs[prefix].id == result.track_ids[prefix]) ++prefix;
+        result.songs.resize(prefix);
+        if (!prefix && !result.track_ids.empty() && !*cancel) {
+            const auto count = std::min<std::size_t>(browse_page_size, result.track_ids.size());
+            const std::vector<uint64_t> ids(result.track_ids.begin(), result.track_ids.begin() + count);
+            if (api.songsByIds(ids, result.songs, cancel)) prefix = count;
+        }
+        result.int_val2 = tv::nextPageOffset(0, prefix);
+        result.more = prefix < result.track_ids.size();
+        break;
+    }
     case Kind::OpenDaily:
+        result.daily_date = localCalendarDate();
         result.ok = api.dailySongs(result.songs, cancel);
         result.text3 = "每日推荐";
         break;
@@ -125,11 +163,36 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         break;
     case Kind::OpenArtist:
         result.ok = api.artistHotSongs(task.target_id, result.songs, result.text, &result.text2, cancel);
-        result.text3 = "歌手热门歌曲";
+        if (!result.ok) result.error = api.lastError();
+        if (!*cancel && api.artistDetail(task.target_id, result.text4, result.int_val, result.int_val2,
+                                        cancel, &result.text, &result.text2)) result.ok = true;
+        if (result.text2.empty() && !result.songs.empty()) result.text2 = result.songs.front().cover_url;
+        result.text3 = "歌手详情";
+        break;
+    case Kind::LoadPlaylistSongs:
+        result.ok = api.songsByIds(task.id_list, result.songs, cancel);
+        result.int_val2 = tv::nextPageOffset(task.int_arg, task.id_list.size());
         break;
     case Kind::OpenRadio:
-        result.ok = api.radioPrograms(task.target_id, result.songs, cancel);
+    case Kind::LoadRadioPrograms:
+        result.ok = api.radioPrograms(task.target_id, browse_page_size, task.int_arg, result.songs, result.more,
+                                      cancel, &result.int_val2);
         result.text3 = "播单节目";
+        break;
+    case Kind::OpenCloudSongs:
+    case Kind::LoadCloudSongs:
+        result.ok = api.cloudSongs(browse_page_size, task.int_arg, result.songs, result.more, cancel, &result.int_val2);
+        result.text = "音乐云盘";
+        result.text3 = "音乐云盘";
+        break;
+    case Kind::SongChorus:
+        result.ok = api.songChorus(task.target_id, result.int_val, result.int_val2, cancel);
+        break;
+    case Kind::Scrobble:
+        result.ok = api.scrobble(task.target_id, task.playlist_id, task.int_arg, cancel);
+        break;
+    case Kind::VipInfo:
+        result.ok = api.vipInfo(result.text, cancel);
         break;
     case Kind::OpenFm:
         result.ok = api.privateFm(result.songs, cancel);
@@ -139,11 +202,13 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         result.ok = api.recentSongs(result.songs, cancel);
         break;
     case Kind::SearchDefault:
-        result.ok = api.defaultSearchKeyword(result.text, result.text2, cancel);
+        result.ok = api.defaultSearchKeyword(result.text, cancel);
         break;
     case Kind::SearchQuery: {
         const auto tab = static_cast<SearchTab>(task.int_arg2);
-        if (tab == SearchTab::Songs) {
+        if (tab == SearchTab::Comprehensive) {
+            result.ok = searchComprehensive(api, task.text_arg, result.artists, result.songs, cancel);
+        } else if (tab == SearchTab::Songs) {
             result.ok = api.searchSongs(task.text_arg, search_page_size, task.int_arg, result.songs, result.int_val2, cancel);
         } else if (tab == SearchTab::Artists) {
             result.ok = api.searchArtists(task.text_arg, search_page_size, task.int_arg, result.artists, result.int_val2, cancel);
@@ -153,21 +218,75 @@ void executeApiTask(NetEaseApi &api, AudioCache &cache, ApiTask &task, ApiRespon
         break;
     }
     case Kind::ResolvePlayUrl: {
-        result.ok = !task.bool_arg && task.text_arg2 == "0" && cache.contains(task.target_id);
-        if (!result.ok)
-            result.ok = api.songUrl(task.target_id, bitrates[task.int_arg], result.text, result.error, cancel);
-        if (!result.ok && !*cancel)
-            result.ok = cache.contains(task.target_id);
+        result.ok = (task.offline_queue || (!task.bool_arg && task.text_arg2 == "0")) &&
+                    cache.contains(task.target_id);
+        if (!result.ok && task.offline_queue) {
+            result.error = "歌曲缓存已失效，请刷新缓存列表";
+        } else if (!result.ok) {
+            result.ok = api.songUrl(task.target_id, static_cast<tv::AudioQuality>(task.int_arg),
+                                   result.text, result.error, cancel, &result.actual_quality);
+            if (result.ok) result.quality_notice = std::move(result.error);
+            else if (!*cancel) result.ok = cache.contains(task.target_id);
+        }
         result.int_val2 = task.int_arg2;
         result.text4 = std::move(task.text_arg2);
         result.queue_payload = std::move(task.song_payload);
         break;
     }
+    case Kind::ResolveSongArtists:
+        result.ok = api.songArtists(task.target_id, result.song_artists, cancel);
+        break;
     case Kind::ExtendHeartbeat:
-        result.ok = api.heartBeatSongs(task.id_list, 12, result.songs, cancel);
+        result.ok = api.heartbeatRecommendations(task.target_id, task.playlist_id, task.id_list, 12,
+                                                 result.songs, cancel);
+        break;
+    case Kind::ExtendFm: result.ok = api.privateFm(result.songs, cancel); break;
+    case Kind::FmTrash: result.ok = api.fmTrash(task.target_id, cancel); break;
+    case Kind::FmSkip: result.ok = api.fmSkip(task.target_id, cancel); break;
+    case Kind::DislikeSong: result.ok = api.dislikeSong(task.target_id, cancel); break;
+    case Kind::SubscribePlaylist:
+        result.ok = api.subscribePlaylist(task.target_id, task.bool_arg, cancel);
+        result.playlist = std::move(task.playlist_payload);
+        break;
+    case Kind::ListPlaylistTargets:
+        result.ok = api.createdPlaylists(result.playlists, cancel);
+        if (!result.ok && !*cancel && api.userPlaylists(result.playlists, cancel)) {
+            result.playlists.erase(std::remove_if(result.playlists.begin(), result.playlists.end(), [&](const Playlist &p) {
+                return p.creator_id != task.uid;
+            }), result.playlists.end());
+            result.ok = true;
+        }
+        break;
+    case Kind::CreatePlaylist:
+        if (api.createPlaylist(task.text_arg, result.playlist, cancel) && !*cancel)
+            result.ok = api.manipulatePlaylistTracks(result.playlist.id, task.target_id, true, cancel);
+        break;
+    case Kind::ManipulatePlaylistTrack:
+        result.ok = api.manipulatePlaylistTracks(task.playlist_id, task.target_id, task.bool_arg, cancel);
+        result.songs = std::move(task.song_payload);
+        break;
+    case Kind::SearchHotChart: result.ok = api.searchHotChart(result.keywords, cancel); break;
+    case Kind::SearchSuggest:
+        result.ok = api.searchSuggest(task.text_arg, result.keywords, cancel);
+        result.text = task.text_arg;
+        break;
+    case Kind::ArtistAlbums:
+        result.artist_album_page = task.artist_album_page;
+        result.ok = api.artistAlbums(task.target_id, task.int_arg2, result.artist_album_page, result.playlists, cancel);
         break;
     case Kind::SyncLikedIds: result.ok = api.likedSongIds(result.ids, cancel); break;
     case Kind::ToggleLike: result.ok = api.likeSong(task.target_id, task.bool_arg, cancel); break;
+    case Kind::HandoffToBackground:
+    case Kind::BackgroundSessionDirty:
+        break; // Local task handled in apiWorkerMain.
+    case Kind::ListAudioCache:
+        result.cache_entries = cache.listEntries();
+        result.ok = true;
+        break;
+    case Kind::RemoveAudioCacheEntry:
+        result.ok = cache.eraseEntry(task.target_id);
+        result.cache_entries = cache.listEntries();
+        break;
     case Kind::ClearAudioCache:
         result.int_val = static_cast<int>(cache.clear().songs);
         result.ok = true;
@@ -186,6 +305,8 @@ int timeMillis(double seconds) {
 
 } // namespace
 
+App::~App() { shutdownScreenOff(); }
+
 int App::run() {
     const bool initialized = init();
     if (initialized) {
@@ -193,6 +314,11 @@ int App::run() {
             pollInput();
             if (!running_) break;
             update();
+            syncScreenOff(clockSeconds());
+            if (screen_off_) {
+                SDL_Delay(16);
+                continue;
+            }
             syncLvglView();
             const auto delay = lv_port_.tickAndRender();
             SDL_Delay(std::clamp<uint32_t>(delay, 1, 8));
@@ -204,6 +330,9 @@ int App::run() {
 
 bool App::init() {
     logInit();
+    lbl_initialized_ = R_SUCCEEDED(lblInitialize());
+    appletHook(&screen_hook_, &App::screenAppletHook, this);
+    screen_hook_registered_ = true;
     const Result romfs_rc = romfsInit();
     romfs_initialized_ = R_SUCCEEDED(romfs_rc);
     if (!romfs_initialized_) net_error_ = "RomFS 挂载失败，无法读取 TLS 证书";
@@ -226,6 +355,7 @@ bool App::init() {
     padInitializeDefault(&pad_);
 
     storage::ensureDir();
+    if (romfs_initialized_) syncBackgroundCaCert();
     player_.cache().init();
     settings_ = storage::loadSettings();
     player_.setEffects(settings_.eq_preset, settings_.reverb_preset);
@@ -250,11 +380,13 @@ bool App::init() {
 }
 
 void App::shutdown() {
+    shutdownScreenOff();
     {
         std::lock_guard<std::mutex> lock(api_mutex_);
         api_stopping_ = true;
         api_all_cancel_ = true;
         api_heartbeat_cancel_ = true;
+        api_fm_cancel_ = true;
         api_browse_cancel_ = true;
         api_play_cancel_ = true;
         api_aux_yield_ = true;
@@ -337,11 +469,15 @@ uint64_t App::postAuxTask(ApiTask task, bool interactive) {
     if (!api_thread_running_) return 0;
     task.serial = ++aux_serial_;
     task.generation = session_generation_;
-    task.device = api_.deviceId();
-    if (task.kind != ApiTaskKind::Logout && (uid_ || task.kind == ApiTaskKind::AccountBootstrap)) {
-        task.session = api_.musicU();
+    if (task.kind != ApiTaskKind::HandoffToBackground && task.kind != ApiTaskKind::BackgroundSessionDirty) {
+        task.device = api_.deviceId();
+        if (task.kind != ApiTaskKind::Logout &&
+            (uid_ || task.kind == ApiTaskKind::AccountBootstrap || task.kind == ApiTaskKind::SearchHotChart ||
+             task.kind == ApiTaskKind::SearchDefault)) {
+            task.session = api_.musicU();
+        }
+        task.uid = uid_;
     }
-    task.uid = uid_;
     {
         std::lock_guard<std::mutex> lock(api_mutex_);
         if (interactive) {
@@ -364,36 +500,49 @@ void App::cancelBrowseTasks() {
             [](const ApiTask &task) { return browseTask(task.kind); }), api_queue_.end());
     }
     if (discover_loading_ || mine_loading_ || search_loading_) ++ui_revision_;
-    detail_request_ = 0;
+    if (track_pagination_.page.request || artist_albums_request_) ++track_revision_;
+    track_pagination_.page.request = 0;
+    followed_artists_page_.request = collected_albums_page_.request = subscribed_voices_page_.request = 0;
+    detail_request_ = artist_request_ = artist_albums_request_ = 0;
     discover_loading_ = mine_loading_ = search_loading_ = false;
     qr_creating_ = qr_poll_in_flight_ = false;
 }
 
-void App::queuePlaybackRequest(ApiTask task) {
+void App::queuePlaybackRequest(ApiTask task, int direction) {
+    task.serial = ++play_serial_;
+    pending_queue_index_ = task.song_payload.empty() ? task.int_arg2 : -1;
+    serial_play_pending_ = true;
+    if (direction) beginDiscChange(task.serial, direction);
+    else failDiscChange(disc_motion_.serial, clockSeconds());
     if (!api_thread_running_) startApiWorker();
     if (!api_thread_running_) {
         if (task.kind == ApiTaskKind::ResolvePlayUrl && player_.cache().contains(task.target_id)) {
             ApiResponse cached;
             cached.kind = task.kind;
+            cached.serial = task.serial;
             cached.ok = true;
             cached.target_id = task.target_id;
             cached.int_val = task.int_arg;
             cached.int_val2 = task.int_arg2;
             cached.bool_val = task.bool_arg;
             cached.text4 = std::move(task.text_arg2);
+            cached.fm_queue = task.fm_queue;
+            cached.offline_queue = task.offline_queue;
+            cached.playlist_id = task.playlist_id;
             cached.queue_payload = std::move(task.song_payload);
             handleApiResponse(std::move(cached));
             return;
         }
+        serial_play_pending_ = false;
+        pending_queue_index_ = -1;
+        failDiscChange(task.serial, clockSeconds());
         toast(net_error_);
         return;
     }
-    task.serial = ++play_serial_;
     task.generation = session_generation_;
     task.device = api_.deviceId();
     if (uid_) task.session = api_.musicU();
     task.uid = uid_;
-    serial_play_pending_ = true;
     {
         std::lock_guard<std::mutex> lock(api_mutex_);
         api_play_cancel_ = true;
@@ -414,6 +563,7 @@ void App::apiWorkerMain() {
     uint64_t generation = UINT64_MAX;
     for (;;) {
         ApiTask task;
+        // Scrobble uses session cancellation so foreground work cannot drop it.
         std::atomic<bool> *cancel = &api_all_cancel_;
         {
             std::unique_lock<std::mutex> lock(api_mutex_);
@@ -423,37 +573,80 @@ void App::apiWorkerMain() {
             api_queue_.pop_front();
             if (playbackTask(task.kind)) cancel = &api_play_cancel_;
             else if (task.kind == ApiTaskKind::ExtendHeartbeat) cancel = &api_heartbeat_cancel_;
+            else if (task.kind == ApiTaskKind::ExtendFm) cancel = &api_fm_cancel_;
             else if (browseTask(task.kind)) cancel = &api_browse_cancel_;
             else if (backgroundTask(task.kind)) cancel = &api_aux_yield_;
             api_all_cancel_ = false;
             *cancel = false;
+        }
+        if (task.kind == ApiTaskKind::BackgroundSessionDirty) {
+            if (!*cancel) notifyBackgroundSessionDirty();
+            continue;
         }
         ApiResponse result;
         result.kind = task.kind;
         result.serial = task.serial;
         result.generation = task.generation;
         result.target_id = task.target_id;
+        result.playlist_id = task.playlist_id;
+        result.fm_queue = task.fm_queue;
+        result.offline_queue = task.offline_queue;
         result.int_val = task.int_arg;
         result.bool_val = task.bool_arg;
         try {
-            if (generation != task.generation || task.kind == ApiTaskKind::QrPoll || task.kind == ApiTaskKind::Logout) {
-                http.clearCookies();
-                generation = task.generation;
+            if (task.kind == ApiTaskKind::HandoffToBackground) {
+                result.handoff = exportQueueToBackground(player_.cache(), task.song_payload, task.int_arg,
+                    task.int_arg2, task.handoff_mode, task.handoff_volume, task.playlist_id, *cancel);
+
+            } else {
+                if (generation != task.generation || task.kind == ApiTaskKind::QrPoll || task.kind == ApiTaskKind::Logout) {
+                    http.clearCookies();
+                    generation = task.generation;
+                }
+                NetEaseApi api(http, task.device, task.session, task.uid);
+                executeApiTask(api, player_.cache(), task, result, cancel);
             }
-            NetEaseApi api(http, task.device, task.session, task.uid);
-            executeApiTask(api, player_.cache(), task, result, cancel);
         } catch (const std::exception &) {
             result.ok = false;
-            result.error = "网络响应处理失败";
+            if (task.kind == ApiTaskKind::HandoffToBackground) result.handoff.error = "后台交接失败，请重试";
+            else result.error = "网络响应处理失败";
         }
         {
             std::lock_guard<std::mutex> lock(api_mutex_);
             if (api_all_cancel_) continue;
             if (!*cancel) api_results_.push_back(std::move(result));
-            else if (cancel == &api_aux_yield_) api_queue_.push_back(std::move(task));
+            else if (cancel == &api_aux_yield_)
+                api_queue_.push_back(std::move(task));
         }
     }
     http.shutdown();
+}
+
+void App::handoffToBackground() {
+    if (handoff_pending_) return;
+    if (play_queue_.empty()) {
+        toast("当前播放队列为空");
+        return;
+    }
+    std::size_t start, count, selected;
+    bg::handoffWindow(play_queue_.size(), static_cast<std::size_t>(std::max(0, playing_index_)), bg::kMaxTracks,
+                      start, count, selected);
+    ApiTask task;
+    task.kind = ApiTaskKind::HandoffToBackground;
+    task.int_arg = static_cast<int>(selected);
+    task.int_arg2 = timeMillis(player_.position());
+    task.handoff_mode = settings_.play_mode;
+    task.handoff_volume = static_cast<int>(std::lround(player_.volume() * 100));
+    task.playlist_id = liked_playlist_id_;
+    task.song_payload.reserve(count);
+    for (std::size_t i = start; i < start + count; ++i) {
+        const auto& song = play_queue_[i];
+        task.song_payload.push_back({song.id, song.name, song.artist, {}, {}, song.duration_ms, {}});
+    }
+    handoff_play_serial_ = committed_play_serial_;
+    handoff_song_id_ = playing_id_;
+    handoff_pending_ = postAuxTask(std::move(task), true) != 0;
+    if (!handoff_pending_) toast("无法启动后台发送任务，请重试");
 }
 
 void App::pollApiResponses() {
@@ -481,6 +674,7 @@ void App::requestBootstrap() {
     ApiTask task;
     task.kind = ApiTaskKind::SearchDefault;
     postAuxTask(std::move(task));
+    requestSearchHotChart();
     if (uid_) requestMineData();
 }
 
@@ -533,9 +727,11 @@ void App::invalidateSession() {
     ++session_generation_;
     ++browse_serial_;
     ++play_serial_;
+    pending_queue_index_ = -1;
+    failDiscChange(disc_motion_.serial, clockSeconds());
     {
         std::lock_guard<std::mutex> lock(api_mutex_);
-        api_all_cancel_ = api_browse_cancel_ = api_play_cancel_ = api_aux_yield_ = api_heartbeat_cancel_ = true;
+        api_all_cancel_ = api_browse_cancel_ = api_play_cancel_ = api_aux_yield_ = api_heartbeat_cancel_ = api_fm_cancel_ = true;
         api_queue_.clear();
         api_results_.clear();
     }
@@ -550,10 +746,30 @@ void App::invalidateSession() {
     lyrics_.clear();
     ++lyric_revision_;
     pending_likes_.clear();
+    pending_subscriptions_.clear();
+    pending_playlist_edits_.clear();
+    playlist_create_request_ = playlist_targets_request_ = artist_albums_request_ = 0;
+    search_hot_request_ = search_suggest_request_ = 0;
+    search_hot_words_.clear();
+    search_default_kw_.clear();
+    vip_info_request_ = chorus_request_ = audio_cache_request_ = audio_cache_removing_id_ = 0;
+    vip_summary_.clear();
+    chorus_start_ms_ = chorus_end_ms_ = -1;
+    scrobble_ = {};
+    track_pagination_ = {};
+    followed_artists_page_ = {};
+    collected_albums_page_ = {};
+    subscribed_voices_page_ = {};
+    closeAudioCachePopup();
+    closeMorePopup();
+    fm_mode_ = fm_advance_ = false;
+    fm_request_ = 0;
+    fm_retry_at_ = 0;
     heartbeat_request_ = 0;
-    heartbeat_advance_ = false;
-    bootstrap_pending_ = serial_play_pending_ = audio_cache_clearing_ = false;
-    home_request_ = mine_request_ = mine_preview_request_ = detail_request_ = 0;
+    heartbeat_advance_ = heartbeat_replace_ = false;
+    bootstrap_pending_ = serial_play_pending_ = audio_cache_clearing_ = handoff_pending_ = false;
+    home_request_ = mine_request_ = mine_preview_request_ = detail_request_ = artist_request_ = 0;
+    artist_picker_index_ = -1;
     qr_poll_in_flight_ = qr_creating_ = false;
     home_loading_ = mine_loading_ = search_loading_ = discover_loading_ = false;
     clearCoverCache();
@@ -576,7 +792,7 @@ void App::logout() {
     task.session = api_.musicU();
     invalidateSession();
     api_.clearSession();
-    postAuxTask(std::move(task));
+    postAuxTask(std::move(task), true);
     uid_ = 0;
     nickname_.clear();
     avatar_url_.clear();
@@ -595,6 +811,7 @@ void App::logout() {
     albums_.clear();
     voices_.clear();
     daily_.clear();
+    daily_date_.clear();
     cloud_recent_.clear();
     mergeRecent();
     liked_ids_.clear();
@@ -608,6 +825,9 @@ void App::logout() {
     discover_songs_.clear();
     heart_seen_ids_.clear();
     search_keyword_.clear();
+    search_suggestions_.clear();
+    sleep_timer_.set(tv::SleepTimer::Mode::Off, clockSeconds());
+    search_tab_ = SearchTab::Comprehensive;
     search_songs_.clear();
     search_artists_.clear();
     search_playlists_.clear();
@@ -617,9 +837,9 @@ void App::logout() {
     play_queue_.clear();
     playing_index_ = -1;
     playing_id_ = 0;
+    offline_queue_ = false;
     active_quality_ = -1;
     starting_quality_refresh_ = false;
-    heartbeat_first_ = -1;
     record_play_start_ = keep_resume_during_start_ = false;
     cover_url_.clear();
     queue_drawer_open_ = false;
@@ -631,22 +851,34 @@ void App::logout() {
     toast("已退出账号");
 }
 
-void App::playSong(const std::vector<Song> &queue, int index, int start_ms) {
+void App::playSong(const std::vector<Song> &queue, int index, int start_ms, int direction, bool offline) {
     if (index < 0 || index >= static_cast<int>(queue.size()) || !queue[index].id) return;
-    if (detail_request_) cancelBrowseTasks();
+    if (detail_request_ || artist_request_) cancelBrowseTasks();
+    if (artist_picker_index_ >= 0) goBack();
     ApiTask task;
     task.kind = ApiTaskKind::ResolvePlayUrl;
     task.target_id = queue[index].id;
     task.int_arg = settings_.quality_index;
     task.int_arg2 = index;
-    task.bool_arg = settings_.quality_refresh;
+    task.offline_queue = offline || (&queue == &play_queue_ && offline_queue_);
+    task.bool_arg = settings_.quality_refresh && !task.offline_queue;
+    if (&queue == &play_queue_) task.playlist_id = playback_source_id_;
+    else if (&queue == &tracks_ && detail_kind_ == ApiTaskKind::OpenPlaylist) task.playlist_id = detail_id_;
     task.text_arg2 = std::to_string(start_ms);
-    heartbeat_advance_ = false;
-    if (&queue != &play_queue_) {
+    if (heartbeat_request_) {
+        const bool replace = heartbeat_replace_;
         cancelHeartbeat();
-        task.song_payload = queue;
+        heartbeat_replace_ = replace;
     }
-    queuePlaybackRequest(std::move(task));
+    if (&queue != &play_queue_) {
+        task.song_payload = queue;
+        task.fm_queue = &queue == &tracks_ && detail_kind_ == ApiTaskKind::OpenFm;
+        fm_advance_ = false;
+    }
+    if (!direction && playing_id_ && (queue[index].id != playing_id_ || index != playing_index_)) {
+        direction = &queue == &play_queue_ && index < playing_index_ ? -1 : 1;
+    }
+    queuePlaybackRequest(std::move(task), direction);
 }
 
 void App::resumePlayback() {
@@ -664,10 +896,18 @@ void App::resumePlayback() {
 
 void App::playAdjacent(int direction, bool automatic) {
     const int count = static_cast<int>(play_queue_.size());
-    if (settings_.play_mode == static_cast<int>(PlayMode::Heartbeat) && direction > 0) {
+    if (fm_mode_) {
+        const int current = pending_queue_index_ >= 0 ? pending_queue_index_ : playing_index_;
+        const int next = current + direction;
+        if (next >= 0 && next < count) playSong(play_queue_, next, 0, direction);
+        else if (direction > 0 && !serial_play_pending_) requestFm(true);
+        return;
+    }
+    if (!offline_queue_ && settings_.play_mode == static_cast<int>(PlayMode::Heartbeat) && direction > 0) {
         if (serial_play_pending_) return;
-        if (playing_index_ + 1 < count) playSong(play_queue_, playing_index_ + 1);
-        else requestHeartbeat(true);
+        if (heartbeat_replace_) requestHeartbeat(true, true);
+        else if (playing_index_ >= 0 && playing_index_ + 1 < count) playSong(play_queue_, playing_index_ + 1, 0, 1);
+        else requestHeartbeat(false, true);
         return;
     }
     if (playing_index_ < 0 || playing_index_ >= count) return;
@@ -675,14 +915,91 @@ void App::playAdjacent(int direction, bool automatic) {
     if (settings_.play_mode == static_cast<int>(PlayMode::Shuffle) && count > 1 && direction > 0) {
         next = (playing_index_ + 1 + static_cast<int>(randomGet64() % (count - 1))) % count;
     } else if (settings_.play_mode != static_cast<int>(PlayMode::RepeatOne) || !automatic) {
-        next = (playing_index_ + direction + count) % count;
+        const int pending = settings_.play_mode == static_cast<int>(PlayMode::Sequential) ? pending_queue_index_ : -1;
+        next = playback::adjacentIndex(count, playing_index_, pending, direction);
     }
-    playSong(play_queue_, next);
+    playSong(play_queue_, next, 0, count > 1 && (next != playing_index_ || serial_play_pending_) ? direction : 0);
+}
+
+void App::cancelFm() {
+    fm_advance_ = false;
+    fm_request_ = 0;
+    fm_retry_at_ = 0;
+    std::lock_guard<std::mutex> lock(api_mutex_);
+    api_fm_cancel_ = true;
+    api_queue_.erase(std::remove_if(api_queue_.begin(), api_queue_.end(), [](const ApiTask &queued) {
+        return queued.kind == ApiTaskKind::ExtendFm;
+    }), api_queue_.end());
+}
+
+void App::requestFm(bool advance) {
+    if (!fm_mode_ || !tv::fmNeedsMore(play_queue_.size(), playing_index_)) return;
+    if (fm_request_) {
+        fm_advance_ |= advance;
+        return;
+    }
+    if (!advance && clockSeconds() < fm_retry_at_) return;
+    ApiTask task;
+    task.kind = ApiTaskKind::ExtendFm;
+    fm_request_ = postAuxTask(std::move(task), advance);
+    fm_advance_ = advance && fm_request_;
+    if (!fm_request_) fm_retry_at_ = clockSeconds() + 15;
+}
+
+void App::skipOrDislikeCurrent(bool dislike) {
+    if (!playing_id_ || serial_play_pending_ || fm_advance_) return;
+    if (!uid_ && (dislike || fm_mode_)) { startLogin(); return; }
+    if (fm_mode_ || dislike) {
+        ApiTask task;
+        task.kind = fm_mode_ ? (dislike ? ApiTaskKind::FmTrash : ApiTaskKind::FmSkip) : ApiTaskKind::DislikeSong;
+        task.target_id = playing_id_;
+        if (!postAuxTask(std::move(task), true)) toast(net_error_);
+    }
+    if (fm_mode_ || playing_index_ + 1 < static_cast<int>(play_queue_.size()) ||
+        settings_.play_mode == static_cast<int>(PlayMode::Heartbeat)) playAdjacent(1);
+    else {
+        player_.pause();
+        auto_next_at_ = std::numeric_limits<double>::infinity();
+    }
+}
+
+void App::setSleepTimer(tv::SleepTimer::Mode mode) {
+    sleep_timer_.set(mode, clockSeconds());
+    sleep_finished_serial_ = player_.finished() ? committed_play_serial_ : 0;
+}
+
+std::string App::sleepTimerLabel() const {
+    constexpr const char *labels[]{"关闭", "播完当前曲", "15分钟", "30分钟", "60分钟"};
+    const auto mode = sleep_timer_.mode();
+    std::string text = labels[static_cast<int>(mode)];
+    if (mode >= tv::SleepTimer::Mode::Minutes15)
+        text += " · " + tv::SleepTimer::formatRemaining(sleep_timer_.remainingSeconds(clockSeconds()));
+    return text;
+}
+
+void App::triggerSleepTimer() {
+    if (serial_play_pending_) {
+        ++play_serial_;
+        pending_queue_index_ = -1;
+        serial_play_pending_ = false;
+        failDiscChange(disc_motion_.serial, clockSeconds());
+        std::lock_guard<std::mutex> lock(api_mutex_);
+        api_play_cancel_ = true;
+        api_queue_.erase(std::remove_if(api_queue_.begin(), api_queue_.end(), [](const ApiTask &queued) {
+            return playbackTask(queued.kind);
+        }), api_queue_.end());
+    }
+    fm_advance_ = false;
+    cancelHeartbeat();
+    auto_next_at_ = std::numeric_limits<double>::infinity();
+    player_.pause();
+    toast("定时关闭已触发，已暂停播放");
 }
 
 void App::cancelHeartbeat() {
+    if (heartbeat_advance_) failDiscChange(0, clockSeconds());
     heartbeat_request_ = 0;
-    heartbeat_advance_ = false;
+    heartbeat_advance_ = heartbeat_replace_ = false;
     std::lock_guard<std::mutex> lock(api_mutex_);
     api_heartbeat_cancel_ = true;
     api_queue_.erase(std::remove_if(api_queue_.begin(), api_queue_.end(), [](const ApiTask &queued) {
@@ -690,49 +1007,83 @@ void App::cancelHeartbeat() {
     }), api_queue_.end());
 }
 
-void App::requestHeartbeat(bool advance) {
-    if (settings_.play_mode != static_cast<int>(PlayMode::Heartbeat) || serial_play_pending_) return;
-    heartbeat_advance_ |= advance;
-    if (heartbeat_request_) return;
-    if (!advance && heartbeat_first_ >= 0 && playing_index_ + 2 < static_cast<int>(play_queue_.size())) return;
+void App::requestHeartbeat(bool replace_upcoming, bool advance) {
+    if (offline_queue_) return;
+    if (fm_mode_ || settings_.play_mode != static_cast<int>(PlayMode::Heartbeat)) return;
+    if (heartbeat_request_) {
+        heartbeat_advance_ |= advance;
+        if (advance && !serial_play_pending_) beginDiscChange(0, 1);
+        return;
+    }
+    heartbeat_replace_ |= replace_upcoming;
+    const char *generating = uid_ ? "心动模式 · 正在生成心动歌单…" : "心动模式 · 未登录，正在尝试相似歌曲…";
+    if (serial_play_pending_) {
+        if (replace_upcoming) toast(generating);
+        return;
+    }
+    const int count = static_cast<int>(play_queue_.size());
+    if (playing_index_ < 0 || playing_index_ >= count || !playing_id_) {
+        if (heartbeat_replace_ || advance) toast("心动模式 · 播放歌曲后生成心动歌单");
+        return;
+    }
+    if (!heartbeat_replace_ && !advance && count - playing_index_ - 1 >= 3) return;
 
     ApiTask task;
     task.kind = ApiTaskKind::ExtendHeartbeat;
-    task.id_list.reserve(play_queue_.size());
-    for (int i = playing_index_ + 1; i < static_cast<int>(play_queue_.size()); ++i)
-        task.id_list.push_back(play_queue_[i].id);
-    for (int i = 0; i <= playing_index_; ++i)
-        task.id_list.push_back(play_queue_[i].id);
-    heartbeat_request_ = postAuxTask(std::move(task), advance);
-    if (!heartbeat_request_ && heartbeat_advance_) {
-        heartbeat_advance_ = false;
+    task.target_id = playing_id_;
+    task.playlist_id = liked_playlist_id_;
+    task.bool_arg = heartbeat_replace_;
+    const int keep = heartbeat_replace_ ? playing_index_ + 1 : count;
+    task.id_list.reserve(keep);
+    for (int i = 0; i < keep; ++i) task.id_list.push_back(play_queue_[i].id);
+    heartbeat_request_ = postAuxTask(std::move(task), heartbeat_replace_ || advance);
+    heartbeat_advance_ = heartbeat_request_ && advance;
+    if (heartbeat_advance_) beginDiscChange(0, 1);
+    if (!heartbeat_request_) {
+        heartbeat_replace_ = false;
         toast("暂时无法获取心动歌曲");
+    } else if (heartbeat_replace_) {
+        toast(generating);
     }
+}
+
+void App::submitScrobble(bool finished) {
+    if (!uid_ || !scrobble_.song_id || scrobble_.play_serial != committed_play_serial_ || scrobble_.submitted) return;
+    const int seconds = tv::scrobbleSeconds(player_.playedSeconds(), finished);
+    if (!seconds) return;
+    ApiTask task;
+    task.kind = ApiTaskKind::Scrobble;
+    task.target_id = scrobble_.song_id;
+    task.playlist_id = scrobble_.source_id;
+    task.int_arg = seconds;
+    scrobble_.submitted = postAuxTask(std::move(task)) != 0;
 }
 
 void App::togglePlayback() {
     if (serial_play_pending_) return;
     if (!playing_id_) {
-        if (settings_.play_mode == static_cast<int>(PlayMode::Heartbeat) && heartbeat_first_ >= 0)
-            playSong(play_queue_, heartbeat_first_);
-        else if (resume_state_) resumePlayback();
+        if (resume_state_) resumePlayback();
         return;
     }
     const auto state = player_.state();
     if (state == Player::State::Error || state == Player::State::Finished) playSong(play_queue_, playing_index_);
-    else player_.togglePause();
+    else if (state == Player::State::Playing || state == Player::State::Paused) {
+        // The audio thread may still be applying the pause requested by the handoff.
+        if (std::isinf(auto_next_at_)) auto_next_at_ = clockSeconds();
+        player_.togglePause();
+    }
 }
 
 void App::openQualityPicker() {
+    if (screen_ == Screen::Player && (artist_request_ || detail_request_)) cancelBrowseTasks();
     cancelTouch();
     view_.slider_drag = false;
     quality_picker_index_ = settings_.quality_index;
     player_last_input_ = clockSeconds();
-    player_dock_hidden_ = false;
 }
 
 void App::selectQuality(int index) {
-    if (index < 0 || index >= static_cast<int>(bitrates.size())) return;
+    if (index < 0 || index >= tv::audio_quality_count) return;
     settings_.quality_index = index;
     settings_.quality_refresh = true;
     saveUserSettings();
@@ -749,7 +1100,7 @@ void App::cycleMode() {
     saveUserSettings();
     toast(modeLabel());
     if (settings_.play_mode == static_cast<int>(PlayMode::Heartbeat)) {
-        requestHeartbeat(player_.finished() && playing_index_ + 1 == static_cast<int>(play_queue_.size()));
+        requestHeartbeat(true, player_.finished());
     } else {
         const bool was_waiting = heartbeat_advance_;
         cancelHeartbeat();
@@ -758,10 +1109,18 @@ void App::cycleMode() {
 }
 
 void App::cyclePlayerStyle() {
-    settings_.player_style = (settings_.player_style + 1) % 3;
-    pure_lyrics_mode_ = false;
-    pure_lyrics_progress_ = 0;
-    player_dock_hidden_ = false;
+    setPlayerStyle(static_cast<PlayerStyle>(tv::nextPlayerStyle(settings_.player_style)));
+}
+
+void App::setPlayerStyle(PlayerStyle style) {
+    if (settings_.player_style == static_cast<int>(style)) return;
+    cancelTouch();
+    cancelDiscGesture(clockSeconds());
+    clearDiscMotion();
+    settings_.player_style = static_cast<int>(style);
+    pure_mode_ = false;
+    pure_progress_ = 0;
+    player_more_focused_ = player_artist_focused_ = false;
     player_last_input_ = clockSeconds();
     saveUserSettings();
     toast(styleLabel());
@@ -851,15 +1210,22 @@ void App::toast(const std::string &message) {
 }
 
 void App::update() {
+    const double now = clockSeconds();
+    bool sleep_due = sleep_timer_.tick(now);
+    if (player_.finished() && sleep_finished_serial_ != committed_play_serial_) {
+        sleep_finished_serial_ = committed_play_serial_;
+        sleep_due |= sleep_timer_.onTrackFinished();
+    }
+    if (sleep_due) triggerSleepTimer();
     pollApiResponses();
     pollLogin();
-    pollCovers();
+    if (!screen_off_) pollCovers();
     pollLyricsResult();
-    const double now = clockSeconds();
     const auto state = player_.state();
     const bool started = state == Player::State::Playing || state == Player::State::Paused || state == Player::State::Finished;
     if (started && record_play_start_ && playing_index_ >= 0) {
         record_play_start_ = false;
+        disc_fallback_.reset();
         if (!keep_resume_during_start_) {
             resume_state_.reset();
             storage::clearResume();
@@ -869,13 +1235,21 @@ void App::update() {
         if (!song.duration_ms) song.duration_ms = timeMillis(player_.duration());
         storage::pushRecent(local_recent_, song);
         mergeRecent();
-        if (starting_quality_refresh_ && !player_.cached() && settings_.quality_index == active_quality_) {
+        requestSongChorus();
+        if (player_.cached() && starting_quality_refresh_) toast("所选音质暂不可用，已从缓存播放");
+        else if (!player_.cached() && !pending_quality_notice_.empty()) toast(pending_quality_notice_);
+        pending_quality_notice_.clear();
+        if (starting_quality_refresh_ && !player_.cached() && settings_.quality_index == requested_quality_) {
             settings_.quality_refresh = false;
             saveUserSettings();
         }
         starting_quality_refresh_ = false;
     }
     if (state == Player::State::Error) {
+        if (record_play_start_) {
+            record_play_start_ = false;
+            restoreDiscAfterStreamError(now);
+        }
         const auto error = player_.error();
         if (!error.empty() && error != last_player_error_) {
             last_player_error_ = error;
@@ -884,12 +1258,18 @@ void App::update() {
     }
     if (confirm_logout_ && now > logout_confirm_until_) confirm_logout_ = false;
     tickResumeSave(state == Player::State::Finished && resume_state_.has_value());
-    if (state == Player::State::Finished && !serial_play_pending_ && now >= auto_next_at_) {
+    if (state == Player::State::Finished && !serial_play_pending_ && !handoff_pending_ && now >= auto_next_at_) {
         auto_next_at_ = std::numeric_limits<double>::infinity();
         playAdjacent(1, true);
     }
-    updatePlayerVisuals(now);
-    syncRecommendResume();
+    if (state == Player::State::Finished) submitScrobble(true);
+    if (fm_mode_ && !serial_play_pending_ && (state == Player::State::Playing || state == Player::State::Paused))
+        requestFm();
+    syncMediaPlayback(screen_off_ || state == Player::State::Playing);
+    if (!screen_off_) {
+        updatePlayerVisuals(now);
+        syncRecommendResume();
+    }
 }
 
 void App::clearCoverCache() {
@@ -908,26 +1288,33 @@ void App::clearCoverCache() {
     cover_cv_.notify_one();
 }
 
-void App::requestCover(const std::string &url, bool priority) {
-    if (url.empty() || assets_.hasImage(url) || !romfs_initialized_ || !socket_initialized_) return;
-    const auto retry = cover_retries_.find(url);
+void App::requestCover(const CoverRequest &request, bool priority) {
+    const auto &key = request.key;
+    if (key.empty() || !romfs_initialized_ || !socket_initialized_ || assets_.hasImage(key)) return;
+    const auto retry = cover_retries_.find(key);
     if (retry != cover_retries_.end() && clockSeconds() < retry->second.next_at) return;
     std::lock_guard<std::mutex> lock(cover_mutex_);
-    if (cover_queued_.count(url)) {
+    if (cover_queued_.count(key)) {
         if (priority) {
-            auto queued = std::find(cover_queue_.begin(), cover_queue_.end(), url);
+            auto queued = std::find_if(cover_queue_.begin(), cover_queue_.end(),
+                                       [&](const CoverRequest &item) { return item.key == key; });
             if (queued != cover_queue_.end()) std::rotate(cover_queue_.begin(), queued, queued + 1);
         }
         return;
     }
     if (cover_queue_.size() >= cover_queue_limit) {
         if (!priority) return;
-        cover_queued_.erase(cover_queue_.back());
+        cover_queued_.erase(cover_queue_.back().key);
         cover_queue_.pop_back();
     }
-    cover_queued_.insert(url);
-    if (priority) cover_queue_.push_front(url);
-    else cover_queue_.push_back(url);
+    const auto queued = cover_queued_.insert(key).first;
+    try {
+        if (priority) cover_queue_.push_front(request);
+        else cover_queue_.push_back(request);
+    } catch (const std::bad_alloc &) {
+        cover_queued_.erase(queued);
+        return;
+    }
     cover_cv_.notify_one();
 }
 
@@ -945,46 +1332,48 @@ void App::coverFailed(const std::string &url) {
 void App::coverWorkerMain() {
     HttpClient http;
     for (;;) {
-        std::string url;
+        CoverRequest request;
         uint64_t generation;
         {
             std::unique_lock<std::mutex> lock(cover_mutex_);
             cover_cv_.wait(lock, [&] {
                 return cover_stop_ || (!cover_queue_.empty() && cover_ready_.size() < cover_ready_limit &&
-                                        cover_ready_bytes_ <= cover_byte_limit - HttpClient::ImageLimit);
+                                        cover_ready_bytes_ <= cover_byte_limit - max_cover_side * max_cover_side * sizeof(uint32_t));
             });
             if (cover_stop_) return;
-            url = std::move(cover_queue_.front());
+            request = std::move(cover_queue_.front());
             cover_queue_.pop_front();
             generation = cover_generation_;
             cover_cancel_ = false;
         }
         std::vector<unsigned char> bytes;
         try {
-            if (!http.download(url, HttpClient::Media::Image, bytes, &cover_cancel_)) bytes = {};
+            DecodedCover cover;
+            if (http.download(request.url, HttpClient::Media::Image, bytes, &cover_cancel_) && !cover_cancel_)
+                cover = LvAssets::decodeCover(bytes, request.style);
+            const auto pixels = cover.image ? cover.image->descriptor()->data_size : 0;
             std::lock_guard<std::mutex> lock(cover_mutex_);
             if (cover_stop_ || generation != cover_generation_) continue;
-            if (bytes.capacity() > cover_byte_limit - cover_ready_bytes_) std::vector<unsigned char>().swap(bytes);
-            cover_ready_.push_back({url, std::move(bytes)});
-            cover_ready_bytes_ += cover_ready_.back().bytes.capacity();
+            cover_ready_.push_back({request.key, std::move(cover)});
+            cover_ready_bytes_ += pixels;
         } catch (const std::bad_alloc &) {
             std::lock_guard<std::mutex> lock(cover_mutex_);
-            if (generation == cover_generation_) cover_queued_.erase(url);
+            if (generation == cover_generation_) cover_queued_.erase(request.key);
             logf("[cover] insufficient memory for download result");
         }
     }
 }
 
 void App::pollCovers() {
-    std::array<CoverResult, 4> done;
+    std::array<CoverResult, 2> done;
     size_t count = 0;
     bool should_start = false;
     {
         std::lock_guard<std::mutex> lock(cover_mutex_);
         while (count < done.size() && !cover_ready_.empty()) {
             auto &item = cover_ready_.front();
-            cover_ready_bytes_ -= item.bytes.capacity();
-            cover_queued_.erase(item.url);
+            if (item.cover.image) cover_ready_bytes_ -= item.cover.image->descriptor()->data_size;
+            cover_queued_.erase(item.key);
             done[count++] = std::move(item);
             cover_ready_.pop_front();
         }
@@ -995,15 +1384,15 @@ void App::pollCovers() {
         const auto &item = done[i];
         bool uploaded = false;
         try {
-            uploaded = !item.bytes.empty() && assets_.onImageReady(item.url, item.bytes);
+            uploaded = assets_.onImageReady(item.key, item.cover);
         } catch (const std::bad_alloc &) {
             logf("[cover] image cache allocation failed");
         }
-        if (uploaded) cover_retries_.erase(item.url);
-        else coverFailed(item.url);
+        if (uploaded) cover_retries_.erase(item.key);
+        else coverFailed(item.key);
     }
     if (!should_start) return;
-    Result rc = threadCreate(&cover_thread_, &App::coverThreadEntry, this, nullptr, 256 * 1024, 0x3B, -2);
+    Result rc = threadCreate(&cover_thread_, &App::coverThreadEntry, this, nullptr, 512 * 1024, 0x3B, -2);
     if (R_SUCCEEDED(rc)) {
         rc = threadStart(&cover_thread_);
         if (R_SUCCEEDED(rc)) {

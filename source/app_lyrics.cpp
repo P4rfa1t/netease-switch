@@ -89,6 +89,7 @@ int App::currentLyric(double position) const {
 }
 
 const char *App::lyricMessage() const {
+    if (!playing_id_) return serial_play_pending_ ? "正在获取播放地址…" : "暂无歌词";
     if (lyrics_song_ != playing_id_) return "正在加载歌词…";
     switch (lyrics_status_) {
     case LyricsStatus::Unloaded: return "正在加载歌词…";

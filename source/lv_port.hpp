@@ -5,6 +5,9 @@
 
 #include <SDL2/SDL.h>
 #include <lvgl.h>
+#include <switch.h>
+
+#include "playback_interaction.hpp"
 
 namespace ntv {
 
@@ -22,7 +25,10 @@ public:
     bool init(SDL_Renderer *renderer);
     void shutdown();
     uint32_t tickAndRender();
+    bool renderOverlay();
+    playback::Touch sampleTouch();
     void cancelPointer();
+    void blockPointer(bool blocked);
     lv_display_t *display() const { return display_; }
     bool touchActive() const { return touch_active_; }
     lv_indev_t *pointer() const { return pointer_; }
@@ -42,6 +48,8 @@ private:
     bool repaint_ = false;
     bool touch_active_ = false;
     bool wait_all_up_ = false;
+    bool pointer_blocked_ = false;
+    HidTouchScreenState touch_state_{};
     uint32_t touch_id_ = 0;
     lv_point_t touch_point_{};
 };

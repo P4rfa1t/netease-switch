@@ -9,6 +9,9 @@
 #include <SDL2/SDL_rect.h>
 #include <lvgl.h>
 
+#include "app_layout.hpp"
+#include "ui.hpp"
+
 namespace ntv {
 namespace tv {
 
@@ -122,6 +125,8 @@ enum class ViewCommand {
     MineTile,
     MineSection,
     SubGridItem,
+    MineLoadMore,
+    TrackLoadMore,
     SearchInput,
     SearchType,
     SearchKeyword,
@@ -134,29 +139,55 @@ enum class ViewCommand {
     TurnPage,
     Control,
     Seek,
+    LyricSeek,
+    OpenCurrentArtist,
+    ArtistChoose,
+    ArtistDismiss,
+    EffectsOpen,
+    EffectsTab,
+    EffectsChoose,
+    EffectsReset,
+    EffectsDismiss,
     QueueItem,
     QueueClose,
+    QueueHandoff,
     QualityChoose,
     QualityDismiss,
-    PureLyricsEnter,
+    PureModeEnter,
+    ScreenOff,
+    VinylStyle,
+    AutoScreenOff,
     SettingsTab,
     SettingsAction,
+    CacheClose,
+    CachePlay,
+    CacheRemove,
+    OpenMoreActions,
+    MoreDismiss,
+    MoreChoose,
+    PlaylistTargetChoose,
+    SleepTimerCycle,
+    PlaylistSubscribe,
+    ArtistDetailTab,
+    ArtistAlbumOpen,
+    ArtistAlbumsMore,
+    SearchHotKeyword,
+    SearchSuggestedKeyword,
 };
 
 struct ViewAction {
     ViewCommand command;
     int value = 0;
     int secondary = 0;
+    uint64_t serial = 0;
 };
 
 struct LvArtwork {
-    int width = 0;
-    int height = 0;
-    int size = 360;
-    std::string url;
-    std::string key;
-    int source_width = 0;
-    int source_height = 0;
+    CoverRequest request;
+    std::string original_url;
+    int download_size = 360;
+    bool bind_pending = false;
+    bool always_request = false;
 };
 
 struct LvButton {
@@ -174,6 +205,7 @@ struct LvTrack {
     lv_obj_t *title = nullptr;
     lv_obj_t *artist = nullptr;
     lv_obj_t *duration = nullptr;
+    lv_obj_t *vip = nullptr;
 };
 
 struct LvLyricRow {
@@ -181,6 +213,12 @@ struct LvLyricRow {
     lv_obj_t *main = nullptr;
     lv_obj_t *roman = nullptr;
     lv_obj_t *translation = nullptr;
+};
+
+struct LvDiscGroup {
+    lv_obj_t *box = nullptr;
+    LvButton disc;
+    lv_obj_t *cover = nullptr;
 };
 
 struct LvView {
@@ -191,9 +229,12 @@ struct LvView {
     lv_obj_t *background = nullptr;
     std::map<lv_obj_t *, ViewAction> actions;
     std::map<lv_obj_t *, LvArtwork> art;
+    CoverRequest atmosphere;
+    std::string atmosphere_url;
     std::map<lv_obj_t *, std::string> labels;
-    std::vector<int32_t> grid_cols;
-    std::vector<int32_t> grid_rows;
+    const layout::Grid *media_grid = nullptr;
+    layout::GridWindow grid_window{0, 0};
+    int grid_focus = -1;
 
     // Top bar
     std::array<lv_obj_t *, 5> nav{};
@@ -205,7 +246,8 @@ struct LvView {
     lv_obj_t *now_pill = nullptr;
     lv_obj_t *now_title = nullptr;
     lv_obj_t *now_art = nullptr;
-    LvButton now_playing;
+    std::array<lv_obj_t *, 4> now_bars{};
+    std::array<double, 4> now_levels{};
 
     // Recommend blocks: each row has horizontal container + cards
     std::vector<lv_obj_t *> block_rows;
@@ -227,6 +269,9 @@ struct LvView {
     lv_obj_t *mine_carousel = nullptr;
     lv_obj_t *mine_banner_art = nullptr;
     lv_obj_t *mine_banner_note = nullptr;
+    lv_obj_t *daily_art = nullptr;
+    lv_obj_t *daily_title = nullptr;
+    lv_obj_t *daily_subtitle = nullptr;
     std::array<lv_obj_t *, 2> sections{};
     std::array<lv_obj_t *, 6> tile_art_front{};
     std::array<lv_obj_t *, 6> tile_art_back{};
@@ -235,17 +280,25 @@ struct LvView {
 
     // Search
     lv_obj_t *search_input_btn = nullptr;
-    std::array<lv_obj_t *, 3> search_type_btns{};
-    std::vector<lv_obj_t *> search_chips;
+    std::array<lv_obj_t *, 4> search_type_btns{};
+    std::array<std::vector<lv_obj_t *>, 2> search_default_chips;
+    std::vector<lv_obj_t *> search_suggest_chips;
     lv_obj_t *search_prev_btn = nullptr;
     lv_obj_t *search_next_btn = nullptr;
     lv_obj_t *search_clear_btn = nullptr;
     lv_obj_t *search_page_lbl = nullptr;
 
     // Settings
-    std::array<lv_obj_t *, 3> settings_tabs{};
+    std::array<lv_obj_t *, layout::settings_tabs.size()> settings_tabs{};
     std::vector<lv_obj_t *> settings_rows;
     std::vector<lv_obj_t *> settings_values;
+    lv_obj_t *settings_sleep_timer = nullptr;
+    lv_obj_t *settings_cache_size = nullptr;
+    lv_obj_t *settings_handoff = nullptr;
+    lv_obj_t *cache_scrim = nullptr;
+    lv_obj_t *cache_status = nullptr;
+    std::vector<lv_obj_t *> cache_choices;
+    uint64_t cache_revision = UINT64_MAX;
 
     // Status overlay
     lv_obj_t *home_status = nullptr;
@@ -263,6 +316,11 @@ struct LvView {
     lv_obj_t *title = nullptr;
     lv_obj_t *subtitle = nullptr;
     lv_obj_t *play_all = nullptr;
+    LvButton playlist_subscribe;
+    std::array<lv_obj_t *, 2> artist_detail_tabs{};
+    lv_obj_t *artist_album_list = nullptr;
+    std::vector<lv_obj_t *> artist_album_rows;
+    LvButton artist_albums_more;
     lv_obj_t *page_label = nullptr;
     lv_obj_t *previous = nullptr;
     lv_obj_t *next = nullptr;
@@ -273,37 +331,63 @@ struct LvView {
     // Player
     lv_obj_t *dock = nullptr;
     lv_obj_t *top_bar = nullptr;
+    lv_obj_t *player_more = nullptr;
     lv_obj_t *slider = nullptr;
+    lv_obj_t *chorus_marker = nullptr;
+    int chorus_x = -1;
+    int chorus_width = 0;
     bool slider_drag = false;
+    uint64_t slider_serial = 0;
     lv_obj_t *elapsed = nullptr;
     lv_obj_t *duration = nullptr;
     lv_obj_t *control_hint = nullptr;
-    std::array<LvButton, 8> controls{};
-    LvButton disc;
+    std::array<LvButton, static_cast<int>(layout::Control::Count)> controls{};
+    LvButton mini_disc;
     LvButton arm;
+    LvDiscGroup disc;
+    LvDiscGroup outgoing_disc;
     lv_obj_t *disc_stage = nullptr;
+    lv_obj_t *vinyl_status = nullptr;
+    lv_obj_t *artist_btn = nullptr;
     lv_obj_t *immersive_title = nullptr;
     lv_obj_t *immersive_lyric = nullptr;
+    lv_obj_t *fall_lyric_second = nullptr;
     lv_obj_t *mini_badge = nullptr;
-    lv_obj_t *mini_badge_art = nullptr;
-    lv_obj_t *mini_badge_title = nullptr;
     lv_obj_t *lyric_pane = nullptr;
     lv_obj_t *lyric_status = nullptr;
     std::vector<LvLyricRow> lyrics;
     uint64_t lyric_revision = UINT64_MAX;
     int lyric_active = -2;
-    int lyric_viewport_step = 0;
+    int pure_layout_step = 0;
     bool lyric_recenter = false;
+    double lyric_manual_until = 0;
+
+    lv_obj_t *more_scrim = nullptr;
+    int more_kind = 0;
+    std::vector<std::string> more_labels;
+    std::string more_status;
+    std::vector<lv_obj_t *> more_choices;
+    lv_obj_t *more_timer_label = nullptr;
+
+    lv_obj_t *artist_scrim = nullptr;
+    std::vector<lv_obj_t *> artist_choices;
 
     lv_obj_t *quality_scrim = nullptr;
-    std::array<lv_obj_t *, 5> quality_choices{};
-    std::array<lv_obj_t *, 5> quality_choice_details{};
+    std::array<lv_obj_t *, layout::quality_rows> quality_choices{};
+    std::array<lv_obj_t *, layout::quality_rows> quality_choice_details{};
+    lv_obj_t *effects_scrim = nullptr;
+    std::array<lv_obj_t *, 2> effects_tabs{};
+    std::array<lv_obj_t *, 2> effects_lists{};
+    std::array<std::vector<lv_obj_t *>, 2> effects_choices;
+    std::array<std::vector<lv_obj_t *>, 2> effects_markers;
+    std::array<int, 2> effects_marked{{-1, -1}};
 
     // Queue Drawer
     lv_obj_t *queue_panel = nullptr;
     lv_obj_t *queue_list = nullptr;
     lv_obj_t *queue_scrim = nullptr;
     lv_obj_t *queue_close = nullptr;
+    LvButton queue_handoff{};
     bool queue_visible = false;
     std::vector<lv_obj_t *> queue_rows;
     std::vector<lv_obj_t *> queue_titles;
