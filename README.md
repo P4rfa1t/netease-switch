@@ -58,7 +58,7 @@ docker run --rm -v "${PWD}:/work" -w /work devkitpro/devkita64:latest bash -lc '
 
 增量构建可省略三个 `clean`。在本地 devkitPro 构建需安装 libnx 和 Switch portlibs，浮层构建还使用 `minizip` 和支持 C++23 的 devkitA64。
 
-两套 C++17 主机单元测试共 **35 组**，前台 21 组、后台 14 组。Ubuntu 需安装 g++、`libssl-dev` 和 `libsdl2-dev`。在仓库根目录运行以下命令。
+两套 C++17 主机单元测试共 **35 组**，前台 21 组、后台 14 组。Ubuntu 需安装 g++、`libssl-dev`、`libsdl2-dev` 和 `libcurl4-openssl-dev`。在仓库根目录运行以下命令。
 
 ```bash
 set -e
